@@ -2,11 +2,11 @@
 
 Application Tkinter de pilotage du robot **Reachy Mini Wireless** (Pollen Robotics / Hugging Face) depuis un Raspberry Pi 5, avec possibilité de recevoir des ordres depuis [agent_groq_ng.py](../Groq_agent) (agent IA personnel basé sur l'API Groq, boucle agentique à function-calling natif).
 
-**Statut : en développement — le robot n'est pas encore reçu.** Le schéma de `/api/move` dans `reachy_client.py` (poses en radians, `head_pose`, endpoints `/move/play/...`) a été mis à jour à partir de la spécification OpenAPI/Swagger publique du daemon — reste à valider en direct dès réception du robot (`http://reachy-mini.local:8000/docs`).
+**Statut : en développement — robot assemblé début août 2026.** Le schéma de `/api/move` dans `reachy_client.py` (poses en radians, `head_pose`, endpoints `/move/play/...`) a été mis à jour à partir de la spécification OpenAPI/Swagger publique du daemon — reste à valider en direct sur le robot (`http://reachy-mini.local:8000/docs`).
 
 ## Matériel
 - Raspberry Pi 5 (16 Go RAM, SSD NVMe 256 Go, Raspberry Pi OS Bookworm) — poste de pilotage, usage bureautique classique (écran, clavier, souris)
-- Reachy Mini Wireless (CM4 embarqué, Wi-Fi, batterie) — tête 6 ddl, rotation du corps, 2 antennes animées, caméra IMX708, 4 micros, haut-parleur 5 W
+- Reachy Mini Wireless (assemblé début août 2026 ; CM4 embarqué, Wi-Fi, batterie) — tête 6 ddl, rotation du corps, 2 antennes animées, caméra IMX708, 4 micros, haut-parleur 5 W
 
 ## Architecture
 Le robot expose nativement une API REST + WebSocket via son daemon embarqué (`http://reachy-mini.local:8000/api`) — aucun serveur pont n'est nécessaire côté Pi5, seulement un client HTTP.
@@ -83,8 +83,41 @@ Depuis Telegram ou le terminal de l'agent :
 
 Actions autorisées par `reachy_cmd.py` : `look` (`left`/`right`/`up`/`down`/`center`), `gesture` (nom d'un mouvement pré-enregistré), `antennas` (angles gauche/droite en degrés), `state` (déclenche un rafraîchissement dans l'onglet État de l'appli).
 
+## Maintenance du robot — diagnostic de compatibilité des paquets
+
+À consulter quand une application du robot (dashboard) ne démarre plus ou se comporte mal après une mise à jour. Connexion : `ssh pollen@reachy-mini.local`.
+
+### Deux environnements Python distincts
+| Environnement          | Contenu                                                                 | À modifier ?                                   |
+|---                     |---                                                                      |---                                             |
+| `/venvs/mini_daemon`   | Daemon Reachy Mini et SDK `reachy_mini`                                 | Non, sauf mise à jour officielle du robot      |
+| `/venvs/apps_venv`     | Applications du dashboard (conversation, openwebui, Gradio, mediapipe…) | Oui, c'est là que les conflits apparaissent    |
+
+Le SDK `reachy_mini` doit rester **à la même version dans les deux environnements** : ne jamais le rétrograder pour satisfaire une application en retard.
+
+### Démarche de diagnostic
+1. **Daemon** — vérifier qu'aucune unité n'est en échec : `systemctl list-units --type=service --state=failed`
+2. **Erreurs récentes** — `journalctl -u reachy-mini-daemon --since "1 hour ago" --no-pager | grep -i -E "traceback|exception|failed|critical"`. Les lignes `uvicorn.error - INFO` ne sont pas des erreurs (nom du logger), et l'avertissement GStreamer sur `rtpgccbwe` est sans conséquence.
+3. **Dépendances des applications** — `/venvs/apps_venv/bin/pip check`
+4. **Sauvegarde avant toute modification** — `/venvs/apps_venv/bin/pip freeze > ~/apps_venv_freeze_AAAAMMJJ.txt`
+5. **Simulation** — `pip install --dry-run ...`. Attention : elle ne vérifie que les paquets à installer, pas les exigences de ceux déjà présents. Relancer `pip check` après l'installation réelle.
+6. **Retour arrière** — `/venvs/apps_venv/bin/pip install -r ~/apps_venv_freeze_AAAAMMJJ.txt`
+
+### Règles
+- Priorité au SDK `reachy_mini` : toute borne de version qui le casserait est à écarter.
+- Une exigence de version dans `pip check` est une déclaration, pas forcément une panne : tester l'application avant de forcer quoi que ce soit.
+- Ne pas faire de `pip install -U` global dans `apps_venv` : c'est ce qui crée la dérive (versions majeures trop récentes pour les anciens paquets).
+- Une application dont le SDK exigé est très en retard, et qui plante, se met à jour ou se désinstalle ; le SDK ne se rétrograde pas.
+- Quand deux applications exigent des versions incompatibles d'un même paquet, une seule peut être satisfaite : choisir celle que l'on utilise le plus.
+
+### État constaté le 22/11/2026
+- SDK `reachy_mini` 1.14.0, identique dans les deux environnements ; daemon sain.
+- Versions retenues dans `apps_venv` : protobuf 4.25.9 (requis par mediapipe), openai 2.28.0 (requis par l'app de conversation), starlette 1.10.0 et pydantic 2.12.5 (requis par `reachy_mini`).
+- Avertissements `pip check` restants, sans effet constaté : gradio (starlette, pydantic), `reachy-openwebui` (openai ≥ 2.30.0), `reachy-radio-dancer` (SDK < 1.10, l'app fonctionne).
+- `reachy-follow-me` désinstallé (SDK attendu 1.11.x).
+
 ## Roadmap
-- [ ] Valider en direct le schéma de `/api/move` (`reachy_client.py`, déjà mis à jour depuis le Swagger public) dès réception du robot
+- [ ] Valider en direct le schéma de `/api/move` (`reachy_client.py`, déjà mis à jour depuis le Swagger public) sur le robot
 - [ ] Vérifier l'accès réseau au micro/haut-parleur depuis le Pi5 (SDK) ou prévoir un script compagnon sur le CM4
 - [ ] Implémenter l'onglet Voix : STT (Faster-Whisper, réutilisé depuis [Studio_Audio](../Studio_Audio)) → Groq → TTS (eSpeak/MBROLA, réutilisé depuis [eSpeak](../eSpeak))
 - [ ] Ajouter une action `move` générique dans `reachy_cmd.py` pour rejouer des mouvements pré-enregistrés depuis l'agent
