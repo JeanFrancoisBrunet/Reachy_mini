@@ -198,8 +198,8 @@ class PilotageReachyApp(tk.Tk):
         super().__init__()
         self.withdraw()
         self.title("Pilotage Reachy Mini — Pi5")
-        self.geometry("900x780")       # largeur x hauteur de la fenêtre (assez haute pour la ligne d'état)
-        self.minsize(700, 680)
+        self.geometry("1060x780")      # largeur x hauteur de la fenêtre (assez large pour les boutons et textes longs)
+        self.minsize(980, 680)
         self.configure(bg=BG_MAIN)
         self._set_window_icon()
 
@@ -218,6 +218,8 @@ class PilotageReachyApp(tk.Tk):
         self._repeat_next_at = 0.0     # horodatage (monotonic) de la prochaine vérification
         self._repeat_last = None       # dernier mouvement lancé
         self._cam_proc = None          # processus reachy_camera.py
+        self._film_active = False      # enregistrement d'un film en cours
+        self._film_path = ""
         self._cam_log = None
         self._cam_mtime = 0.0
         self._cam_last_update = 0.0    # dernière image nouvelle reçue (monotonic)
@@ -790,6 +792,8 @@ class PilotageReachyApp(tk.Tk):
         tk.Button(btn_row, text="📷 Enregistrer une photo", command=self._save_photo, **BTN_KW).pack(
             side="left", padx=4
         )
+        self.btn_film = tk.Button(btn_row, text="⏺ Enregistrer un film", command=self._toggle_film, **BTN_KW)
+        self.btn_film.pack(side="left", padx=4)
         self.camera_label = tk.Label(
             frame, text="Caméra arrêtée.", font=FONT_SMALL, fg=COLOR_GRAY, bg=BG_MAIN,
             wraplength=600, justify="center",
@@ -809,9 +813,11 @@ class PilotageReachyApp(tk.Tk):
             except OSError:
                 pass
         try:
+            os.makedirs(os.path.dirname(rc.CAMERA_FILE), exist_ok=True)
             self._cam_log = open(rc.CAMERA_FILE + ".log", "w", encoding="utf-8")
             self._cam_proc = subprocess.Popen(
                 [rc.SDK_PYTHON, script], stdout=self._cam_log, stderr=subprocess.STDOUT, cwd=HERE,
+                env=rc.camera_env(),
             )
         except OSError as e:
             self._close_camera_log()
@@ -828,6 +834,10 @@ class PilotageReachyApp(tk.Tk):
     def _camera_tick(self):
         if self._cam_proc is None:
             return
+        if self._film_active and not os.path.exists(self._film_control()):
+            # le script a abandonné l'enregistrement (ffmpeg absent ou arrêté)
+            self._film_reset()
+            self._set_status(f"Film interrompu. {self._camera_log_tail()}".strip(), ok=False)
         code = self._cam_proc.poll()
         if code is not None:
             tail = self._camera_log_tail()
@@ -885,7 +895,46 @@ class PilotageReachyApp(tk.Tk):
                 pass
             self._cam_log = None
 
+    # ---------- Film ----------
+    def _film_control(self) -> str:
+        return rc.CAMERA_FILE + ".rec"
+
+    def _film_reset(self):
+        self._film_active = False
+        self.btn_film.configure(text="⏺ Enregistrer un film")
+
+    def _toggle_film(self):
+        """Démarre ou arrête l'enregistrement d'un film (dans le dossier des images)."""
+        if self._film_active:
+            try:
+                os.remove(self._film_control())
+            except OSError:
+                pass
+            self._film_reset()
+            self._set_status(f"Film enregistré : {self._film_path}", ok=True)
+            return
+        if self._cam_proc is None:
+            self._set_status("Démarrez d'abord la caméra pour enregistrer un film.", ok=False)
+            return
+        try:
+            os.makedirs(rc.IMAGES_DIR, exist_ok=True)
+            self._film_path = os.path.join(rc.IMAGES_DIR, time.strftime("reachy_film_%Y%m%d_%H%M%S.mp4"))
+            with open(self._film_control(), "w", encoding="utf-8") as f:
+                f.write(self._film_path)
+        except OSError as e:
+            self._set_status(f"Enregistrement impossible : {describe_error(e)}", ok=False)
+            return
+        self._film_active = True
+        self.btn_film.configure(text="⏹ Arrêter le film")
+        self._set_status(f"Film en cours : {self._film_path}", ok=True)
+
     def _stop_camera(self):
+        if self._film_active:
+            try:
+                os.remove(self._film_control())
+            except OSError:
+                pass
+            self._film_reset()
         proc, self._cam_proc = self._cam_proc, None
         if proc is not None and proc.poll() is None:
             proc.terminate()
@@ -903,7 +952,7 @@ class PilotageReachyApp(tk.Tk):
         if not os.path.exists(rc.CAMERA_FILE):
             self._set_status("Aucune image à enregistrer : démarrez d'abord la caméra.", ok=False)
             return
-        folder = os.path.expanduser("~/Pictures")
+        folder = rc.IMAGES_DIR
         try:
             os.makedirs(folder, exist_ok=True)
             target = os.path.join(folder, time.strftime("reachy_%Y%m%d_%H%M%S.jpg"))
@@ -944,6 +993,12 @@ class PilotageReachyApp(tk.Tk):
         self.apps_only_valid = tk.BooleanVar(value=bool(self._apps_valid))
         tk.Checkbutton(
             filt, text="Validées seulement", variable=self.apps_only_valid, command=self._refresh_apps_view,
+            font=FONT_SMALL, fg=COLOR_WHITE, bg=BG_PANEL, selectcolor=BG_MAIN,
+            activebackground=BG_PANEL, activeforeground=COLOR_GOLD,
+        ).pack(side="left", padx=4)
+        self.apps_installed_only = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            filt, text="Installées seulement (au listage)", variable=self.apps_installed_only,
             font=FONT_SMALL, fg=COLOR_WHITE, bg=BG_PANEL, selectcolor=BG_MAIN,
             activebackground=BG_PANEL, activeforeground=COLOR_GOLD,
         ).pack(side="left", padx=4)
@@ -995,7 +1050,8 @@ class PilotageReachyApp(tk.Tk):
 
     def _list_apps(self):
         self._set_status("Lecture de la liste des applications…", ok=True)
-        self._submit(rc.list_apps, on_ok=self._fill_apps, on_err=self._apps_error)
+        source = "installed" if self.apps_installed_only.get() else None
+        self._submit(lambda: rc.list_apps(source), on_ok=self._fill_apps, on_err=self._apps_error)
 
     def _fill_apps(self, result):
         names = self._app_names(result)
@@ -1069,7 +1125,7 @@ class PilotageReachyApp(tk.Tk):
         self._set_status(f"Démarrage de {name}…", ok=True)
         self._submit(
             lambda: rc.start_app(name),
-            on_err=self._apps_error,
+            on_err=lambda e: self._apps_error(e, hint_not_installed=True),
             on_ok=lambda _: (self._set_status(f"Application démarrée : {name}", ok=True),
                              self.after(1500, self._app_status)),
         )
@@ -1103,9 +1159,13 @@ class PilotageReachyApp(tk.Tk):
         self.apps_text.insert("1.0", text)
         self.apps_text.configure(state="disabled")
 
-    def _apps_error(self, e: Exception):
+    def _apps_error(self, e: Exception, hint_not_installed: bool = False):
         """Affiche l'erreur complète dans la zone d'état de l'onglet (le détail du daemon est utile au diagnostic)."""
         message = describe_error(e)
+        if hint_not_installed and isinstance(e, rc.ReachyApiError) and e.status in (400, 404, 500):
+            message += ("\n\nCause fréquente : l'application figure dans la liste en ligne mais n'est pas installée "
+                        "sur le robot. Cochez « Installées seulement » puis « Lister » pour ne voir que celles "
+                        "qui peuvent démarrer ; l'installation se fait depuis le tableau de bord du robot.")
         self._set_status(message, ok=False)
         self._show_app_text(message)
 

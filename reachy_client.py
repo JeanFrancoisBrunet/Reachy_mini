@@ -9,6 +9,8 @@ Réglages facultatifs, par variables d'environnement :
     REACHY_BASE_URL         URL de base de l'API du daemon
     REACHY_QUEUE_FILE       chemin de la file de commandes JSON
     REACHY_DEFAULT_DATASET  jeu de mouvements enregistrés utilisé par défaut
+    REACHY_IMAGES_DIR       dossier des photos et des films enregistrés à la demande
+    REACHY_GST_PLUGIN_PATH  dossier des plugins GStreamer WebRTC si GST_PLUGIN_PATH n'est pas défini
     REACHY_CAMERA_FILE      fichier JPEG où reachy_camera.py écrit l'image courante
     REACHY_SDK_PYTHON       interpréteur Python du venv qui contient le SDK `reachy_mini`
 """
@@ -19,6 +21,7 @@ import math
 import mimetypes
 import os
 import sys
+import tempfile
 import uuid
 import urllib.error
 import urllib.request
@@ -38,16 +41,41 @@ QUEUE_FILE = os.environ.get(
 # Caméra : l'image n'est pas exposée par l'API REST mais par le SDK officiel (WebRTC).
 # reachy_camera.py, lancé avec l'interpréteur du venv du SDK, écrit l'image courante dans CAMERA_FILE.
 _HERE = os.path.dirname(os.path.abspath(__file__))
-CAMERA_FILE = os.environ.get("REACHY_CAMERA_FILE", os.path.join(_HERE, "reachy_camera_frame.jpg"))
+# Les photos et les films enregistrés à la demande vont dans un seul dossier, à côté des scripts par défaut.
+IMAGES_DIR = os.environ.get("REACHY_IMAGES_DIR") or os.path.join(_HERE, "images")
+# L'image courante du flux (écrasée en continu) reste dans le dossier temporaire : elle n'est jamais
+# conservée, sauf si l'utilisateur clique sur « Enregistrer une photo ».
+_CAMERA_TMP = os.path.join(tempfile.gettempdir(), f"reachy_camera_{os.getuid()}")
+CAMERA_FILE = os.environ.get("REACHY_CAMERA_FILE") or os.path.join(_CAMERA_TMP, "reachy_camera_frame.jpg")
+# Plugins GStreamer WebRTC (gst-plugins-rs) : un lancement depuis le bureau n'hérite pas du GST_PLUGIN_PATH du terminal.
+GST_PLUGIN_DIRS = os.environ.get("REACHY_GST_PLUGIN_PATH") or "/opt/gst-plugins-rs/lib"
+
+
+def camera_env() -> dict:
+    """Environnement du script caméra : celui de l'appli, avec GST_PLUGIN_PATH complété si besoin."""
+    import glob
+    env = dict(os.environ)
+    if not env.get("GST_PLUGIN_PATH", "").strip(":"):
+        found = [p for p in glob.glob(os.path.join(GST_PLUGIN_DIRS, "*")) if os.path.isdir(p)]
+        if os.path.isdir(GST_PLUGIN_DIRS):
+            found.append(GST_PLUGIN_DIRS)
+        if found:
+            env["GST_PLUGIN_PATH"] = ":".join(found)
+    return env
 
 
 def _find_sdk_python() -> str:
-    """Premier venv du projet (.venv ou venv) trouvé, sinon l'interpréteur courant."""
+    """Venv du projet (.venv ou venv) qui contient le SDK reachy_mini ; à défaut le premier venv
+    trouvé, sinon l'interpréteur courant."""
+    import glob
+    found = []
     for name in (".venv", "venv"):
         candidate = os.path.join(_HERE, name, "bin", "python")
         if os.path.exists(candidate):
-            return candidate
-    return sys.executable
+            found.append(candidate)
+            if glob.glob(os.path.join(_HERE, name, "lib", "python*", "site-packages", "reachy_mini")):
+                return candidate
+    return found[0] if found else sys.executable
 
 
 SDK_PYTHON = os.environ.get("REACHY_SDK_PYTHON") or _find_sdk_python()
@@ -297,9 +325,11 @@ def play_recorded_move(move_name: str, dataset_name: str = DEFAULT_DATASET) -> d
 #  APPLICATIONS DU ROBOT (/api/apps/...)
 # =============================================================================
 
-def list_apps():
-    """Applications disponibles sur le robot (conversation, danse…)."""
-    return _request("GET", "/apps/list-available", timeout=REACHY_APPS_TIMEOUT)
+def list_apps(source_kind: str | None = None):
+    """Applications du robot. Sans argument : toutes (installées ou seulement publiées en ligne).
+    `source_kind="installed"` : uniquement celles qui sont installées et donc démarrables."""
+    path = "/apps/list-available" + (f"/{quote(source_kind)}" if source_kind else "")
+    return _request("GET", path, timeout=REACHY_APPS_TIMEOUT)
 
 
 def current_app_status():
