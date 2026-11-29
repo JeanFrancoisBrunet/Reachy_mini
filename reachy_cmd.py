@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """
-reachy_cmd.py — écrit une commande dans la file JSON lue par pilotage_reachy_Pi5.py.
+reachy_cmd.py — dépose une commande dans la file JSON lue par pilotage_reachy_Pi5.py.
 
 Appelé par agent_groq_ng.py via le tool `shell` existant (whitelist étendue à `python3`) :
-    /tool shell python3 ~/Projects/Reachy/reachy_cmd.py look right
-    /tool shell python3 ~/Projects/Reachy/reachy_cmd.py gesture nod
-    /tool shell python3 ~/Projects/Reachy/reachy_cmd.py state
-    /tool shell python3 ~/Projects/Reachy/reachy_cmd.py speak "Bonjour Jean-François"
+    python3 reachy_cmd.py look <left|right|up|down|center>
+    python3 reachy_cmd.py gesture <mouvement> [jeu_de_mouvements]
+    python3 reachy_cmd.py antennas <gauche_deg> [droite_deg]
+    python3 reachy_cmd.py body <angle_deg>
+    python3 reachy_cmd.py volume <0-100>
+    python3 reachy_cmd.py speak <texte>
+    python3 reachy_cmd.py stop
+    python3 reachy_cmd.py state
 
 agent_groq_ng.py ne connaît jamais le format JSON interne : cet unique script fait le pont,
 avec un verrou fcntl (même pattern que append_exchange_to_history() dans agent_groq_ng.py)
 pour éviter toute écriture concurrente corrompue si plusieurs commandes arrivent vite.
+Les arguments sont validés ici, pour que l'agent reçoive tout de suite un message d'erreur clair.
 """
 
 import sys
@@ -19,14 +24,51 @@ import fcntl
 import time
 import os
 
-QUEUE_FILE = "/home/jfbrunet/Projects/Reachy/reachy_cmd_queue.json"  
+from reachy_client import QUEUE_FILE  # chemin partagé avec pilotage_reachy_Pi5.py
 
-ALLOWED_ACTIONS = {"look", "gesture", "state", "antennas", "speak"}
+ALLOWED_ACTIONS = {"look", "gesture", "state", "antennas", "speak", "body", "volume", "stop"}
+DIRECTIONS = {"left", "right", "up", "down", "center"}
+
+
+def _numbers(args: str, minimum: int, maximum: int) -> list[float] | None:
+    parts = args.split()
+    if not minimum <= len(parts) <= maximum:
+        return None
+    try:
+        return [float(p) for p in parts]
+    except ValueError:
+        return None
+
+
+def validate(action: str, args: str) -> str | None:
+    """Renvoie un message d'erreur si les arguments sont invalides, sinon None."""
+    if action == "look" and args.strip() not in DIRECTIONS:
+        return f"direction attendue : {', '.join(sorted(DIRECTIONS))}"
+    if action == "gesture" and not args.strip():
+        return "nom de mouvement attendu"
+    if action == "antennas" and _numbers(args, 1, 2) is None:
+        return "angles attendus en degrés : <gauche> [droite]"
+    if action == "body" and _numbers(args, 1, 1) is None:
+        return "angle attendu en degrés"
+    if action == "volume":
+        nums = _numbers(args, 1, 1)
+        if nums is None or not 0 <= nums[0] <= 100:
+            return "volume attendu entre 0 et 100"
+    if action == "speak" and not args.strip():
+        return "texte attendu"
+    if action in {"stop", "state"} and args.strip():
+        return "aucun argument attendu"
+    return None
 
 
 def append_command(action: str, args: str) -> None:
     if action not in ALLOWED_ACTIONS:
         print(f"❌ Action non autorisée : {action} (autorisées : {', '.join(sorted(ALLOWED_ACTIONS))})")
+        sys.exit(1)
+
+    error = validate(action, args)
+    if error:
+        print(f"❌ Arguments invalides pour '{action}' : {error}")
         sys.exit(1)
 
     entry = {"action": action, "args": args, "ts": time.time()}

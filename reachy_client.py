@@ -3,40 +3,125 @@ reachy_client.py
 Client HTTP minimal pour l'API REST du daemon Reachy Mini Wireless.
 Réutilisé par pilotage_reachy_Pi5.py et par reachy_cmd.py.
 
-Doc de référence : http://reachy-mini.local:8000/docs (Swagger, une fois le robot sur le réseau)
+Doc de référence : http://reachy-mini.local:8000/docs (Swagger) et /openapi.json
+
+Réglages facultatifs, par variables d'environnement :
+    REACHY_BASE_URL         URL de base de l'API du daemon
+    REACHY_QUEUE_FILE       chemin de la file de commandes JSON
+    REACHY_DEFAULT_DATASET  jeu de mouvements enregistrés utilisé par défaut
+    REACHY_CAMERA_FILE      fichier JPEG où reachy_camera.py écrit l'image courante
+    REACHY_SDK_PYTHON       interpréteur Python du venv qui contient le SDK `reachy_mini`
 """
 
+import http.client
 import json
 import math
 import mimetypes
 import os
+import sys
 import uuid
-import urllib.request
 import urllib.error
+import urllib.request
+from urllib.parse import quote
 
-REACHY_BASE_URL = "http://reachy-mini.local:8000/api"
-REACHY_TIMEOUT = 3  # secondes — ne jamais bloquer l'appelant si le robot dort/hors ligne
+REACHY_BASE_URL = os.environ.get("REACHY_BASE_URL", "http://reachy-mini.local:8000/api")
+REACHY_TIMEOUT = 3          # secondes — ne jamais bloquer l'appelant si le robot dort/hors ligne
 REACHY_UPLOAD_TIMEOUT = 10  # secondes — un peu plus long pour l'upload de fichiers son
+REACHY_APPS_TIMEOUT = 15    # secondes — démarrage/arrêt/liste des applications du robot
+
+# File de commandes partagée entre reachy_cmd.py (écrit) et pilotage_reachy_Pi5.py (lit)
+QUEUE_FILE = os.environ.get(
+    "REACHY_QUEUE_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "reachy_cmd_queue.json"),
+)
+
+# Caméra : l'image n'est pas exposée par l'API REST mais par le SDK officiel (WebRTC).
+# reachy_camera.py, lancé avec l'interpréteur du venv du SDK, écrit l'image courante dans CAMERA_FILE.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+CAMERA_FILE = os.environ.get("REACHY_CAMERA_FILE", os.path.join(_HERE, "reachy_camera_frame.jpg"))
 
 
-class ReachyUnavailable(Exception):
+def _find_sdk_python() -> str:
+    """Premier venv du projet (.venv ou venv) trouvé, sinon l'interpréteur courant."""
+    for name in (".venv", "venv"):
+        candidate = os.path.join(_HERE, name, "bin", "python")
+        if os.path.exists(candidate):
+            return candidate
+    return sys.executable
+
+
+SDK_PYTHON = os.environ.get("REACHY_SDK_PYTHON") or _find_sdk_python()
+
+# Jeu de mouvements enregistrés par défaut (à adapter à ceux présents sur le robot)
+DEFAULT_DATASET = os.environ.get(
+    "REACHY_DEFAULT_DATASET", "pollen-robotics/reachy-mini-emotions-library"
+)
+
+
+# =============================================================================
+#  ERREURS
+# =============================================================================
+
+class ReachyError(Exception):
+    """Classe de base des erreurs du client Reachy."""
+
+
+class ReachyUnavailable(ReachyError):
     """Levée quand le robot ne répond pas (éteint, hors Wi-Fi, daemon down)."""
-    pass
 
 
-def _request(method: str, path: str, payload: dict | None = None, timeout: float = REACHY_TIMEOUT) -> dict:
+class ReachyApiError(ReachyError):
+    """Levée quand le daemon répond mais refuse la requête (404, 422, 503…)."""
+
+    def __init__(self, status: int, detail: str = ""):
+        self.status = status
+        self.detail = detail
+        super().__init__(f"Erreur API {status}" + (f" : {detail}" if detail else ""))
+
+
+# =============================================================================
+#  REQUÊTES
+# =============================================================================
+
+def _http_detail(e: urllib.error.HTTPError) -> str:
+    """Extrait un message lisible du corps d'une réponse d'erreur HTTP."""
+    try:
+        raw = e.read().decode("utf-8", "replace")
+    except Exception:
+        return str(e.reason or "")
+    try:
+        data = json.loads(raw)
+        detail = data.get("detail", data) if isinstance(data, dict) else data
+        raw = detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False)
+    except ValueError:
+        pass
+    return raw.strip()[:1500]
+
+
+def _send(req: urllib.request.Request, timeout: float):
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read()
+    except urllib.error.HTTPError as e:  # à intercepter avant URLError (sous-classe)
+        raise ReachyApiError(e.code, _http_detail(e)) from e
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+        raise ReachyUnavailable(f"Robot injoignable ({e})") from e
+    if not body:
+        return {}
+    try:
+        return json.loads(body)
+    except ValueError:
+        return {"raw": body.decode("utf-8", "replace")}
+
+
+def _request(method: str, path: str, payload: dict | None = None, timeout: float = REACHY_TIMEOUT):
     url = f"{REACHY_BASE_URL}{path}"
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(
         url, data=data, method=method,
         headers={"Content-Type": "application/json"},
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read()
-            return json.loads(body) if body else {}
-    except (urllib.error.URLError, TimeoutError, ConnectionRefusedError) as e:
-        raise ReachyUnavailable(f"Robot injoignable ({e})") from e
+    return _send(req, timeout)
 
 
 # =============================================================================
@@ -46,6 +131,23 @@ def _request(method: str, path: str, payload: dict | None = None, timeout: float
 def get_state() -> dict:
     """État complet : pose tête, yaw corps, antennes, direction du son, control_mode, batterie..."""
     return _request("GET", "/state/full")
+
+
+# =============================================================================
+#  DAEMON (/api/daemon/...)
+# =============================================================================
+
+def daemon_status() -> dict:
+    """État du daemon (en cours, arrêté, en erreur…)."""
+    return _request("GET", "/daemon/status")
+
+
+def start_daemon() -> dict:
+    """
+    Relance le pilote du robot quand le daemon répond mais renvoie « Backend not running »
+    (503) — typiquement après l'arrêt de l'application de bureau.
+    """
+    return _request("POST", "/daemon/start", timeout=REACHY_APPS_TIMEOUT)
 
 
 # =============================================================================
@@ -80,12 +182,16 @@ def disable_motors() -> dict:
 #  MOUVEMENT
 # =============================================================================
 
-def move_head(pitch: float = 0.0, yaw: float = 0.0, roll: float = 0.0, duration: float = 0.8) -> dict:
+def move_head(pitch: float = 0.0, yaw: float = 0.0, roll: float = 0.0, duration: float = 0.8,
+              body_yaw_deg: float | None = None) -> dict:
     """
-    Déplace la tête vers une pose cible (angles en RADIANS, conforme au schéma
-    GotoModelRequest/XYZRPYPose réel de la spec OpenAPI du daemon).
+    Déplace la tête vers une pose cible, avec interpolation côté daemon
+    (angles de la tête en RADIANS, conforme au schéma GotoModelRequest/XYZRPYPose
+    de la spec OpenAPI). body_yaw_deg (degrés) fait tourner aussi le corps.
     """
     payload = {"head_pose": {"pitch": pitch, "yaw": yaw, "roll": roll}, "duration": duration}
+    if body_yaw_deg is not None:
+        payload["body_yaw"] = math.radians(body_yaw_deg)
     return _request("POST", "/move/goto", payload)
 
 
@@ -113,21 +219,136 @@ def antennas(left_deg: float, right_deg: float, duration: float = 0.6) -> dict:
     return _request("POST", "/move/goto", payload)
 
 
-def play_recorded_move(move_name: str, dataset_name: str = "default") -> dict:
+def body_yaw(angle_deg: float, duration: float = 0.8) -> dict:
+    """Fait tourner le corps (angle en degrés), avec interpolation côté daemon."""
+    return _request("POST", "/move/goto", {"body_yaw": math.radians(angle_deg), "duration": duration})
+
+
+def set_target(head_deg: tuple | None = None, body_yaw_deg: float | None = None,
+               antennas_deg: tuple | None = None) -> dict:
     """
-    Rejoue un mouvement pré-enregistré via /api/move/play/recorded-move-dataset/{dataset_name}/{move_name}
-    (POST sans body, noms dans l'URL — pas de route générique /move/play).
-    dataset_name="default" est un choix provisoire : à confirmer une fois le robot connecté,
-    via GET /api/move/recorded-move-datasets/list/{dataset_name} pour voir les moves disponibles.
+    Pilotage continu (POST /api/move/set_target) : la cible est appliquée immédiatement,
+    sans interpolation côté daemon. À appeler à cadence régulière pour un mouvement fluide.
+    head_deg = (pitch, yaw, roll) en degrés ; antennas_deg = (gauche, droite) en degrés.
+    Les éléments à None sont omis de la requête.
     """
-    return _request("POST", f"/move/play/recorded-move-dataset/{dataset_name}/{move_name}")
+    payload = {}
+    if head_deg is not None:
+        pitch, yaw, roll = head_deg
+        payload["target_head_pose"] = {
+            "pitch": math.radians(pitch), "yaw": math.radians(yaw), "roll": math.radians(roll),
+        }
+    if body_yaw_deg is not None:
+        payload["target_body_yaw"] = math.radians(body_yaw_deg)
+    if antennas_deg is not None:
+        payload["target_antennas"] = [math.radians(antennas_deg[0]), math.radians(antennas_deg[1])]
+    return _request("POST", "/move/set_target", payload)
+
+
+def _uuid_of(item) -> str | None:
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        return item.get("uuid")
+    return None
+
+
+def running_moves() -> list:
+    """Identifiants des mouvements en cours d'exécution (GET /api/move/running)."""
+    res = _request("GET", "/move/running")
+    if isinstance(res, dict):
+        res = res.get("moves", res.get("running", []))
+    return [u for u in (_uuid_of(i) for i in (res or [])) if u]
+
+
+def stop_move(move_uuid: str) -> dict:
+    """Arrête un mouvement précis (POST /api/move/stop)."""
+    return _request("POST", "/move/stop", {"uuid": move_uuid})
+
+
+def stop_all_moves() -> int:
+    """Arrête tous les mouvements en cours ; renvoie leur nombre."""
+    running = running_moves()
+    for move_uuid in running:
+        stop_move(move_uuid)
+    return len(running)
+
+
+def _dataset_path(dataset_name: str) -> str:
+    return quote(dataset_name.strip("/"), safe="/")
+
+
+def list_recorded_moves(dataset_name: str = DEFAULT_DATASET):
+    """Liste les mouvements d'un jeu de mouvements enregistrés."""
+    return _request("GET", f"/move/recorded-move-datasets/list/{_dataset_path(dataset_name)}")
+
+
+def play_recorded_move(move_name: str, dataset_name: str = DEFAULT_DATASET) -> dict:
+    """
+    Rejoue un mouvement pré-enregistré via
+    /api/move/play/recorded-move-dataset/{dataset_name}/{move_name} (POST sans body).
+    """
+    return _request(
+        "POST", f"/move/play/recorded-move-dataset/{_dataset_path(dataset_name)}/{quote(move_name)}"
+    )
+
+
+# =============================================================================
+#  APPLICATIONS DU ROBOT (/api/apps/...)
+# =============================================================================
+
+def list_apps():
+    """Applications disponibles sur le robot (conversation, danse…)."""
+    return _request("GET", "/apps/list-available", timeout=REACHY_APPS_TIMEOUT)
+
+
+def current_app_status():
+    """État de l'application en cours d'exécution."""
+    return _request("GET", "/apps/current-app-status")
+
+
+def start_app(app_name: str) -> dict:
+    """Démarre une application du robot (elle prend la main sur le robot)."""
+    return _request("POST", f"/apps/start-app/{quote(app_name)}", timeout=REACHY_APPS_TIMEOUT)
+
+
+def stop_current_app() -> dict:
+    """Arrête l'application en cours."""
+    return _request("POST", "/apps/stop-current-app", timeout=REACHY_APPS_TIMEOUT)
+
+
+# =============================================================================
+#  VOLUME (POST /api/volume/...)
+# =============================================================================
+
+def _level(res) -> int | None:
+    value = res.get("volume") if isinstance(res, dict) else None
+    return int(value) if isinstance(value, (int, float)) else None
+
+
+def get_volume() -> int | None:
+    """Volume du haut-parleur en % (None si la réponse n'est pas reconnue)."""
+    return _level(_request("GET", "/volume/current"))
+
+
+def set_volume(percent: int) -> dict:
+    return _request("POST", "/volume/set", {"volume": int(max(0, min(100, percent)))})
+
+
+def get_mic_volume() -> int | None:
+    """Volume du micro en % (None si la réponse n'est pas reconnue)."""
+    return _level(_request("GET", "/volume/microphone/current"))
+
+
+def set_mic_volume(percent: int) -> dict:
+    return _request("POST", "/volume/microphone/set", {"volume": int(max(0, min(100, percent)))})
 
 
 # =============================================================================
 #  SON / VOIX (POST /api/media/...)
 # =============================================================================
 
-def list_sounds() -> dict:
+def list_sounds():
     """Liste les fichiers son déjà présents sur le robot."""
     return _request("GET", "/media/sounds")
 
@@ -144,7 +365,7 @@ def stop_sound() -> dict:
 
 def delete_sound(filename: str) -> dict:
     """Supprime un fichier son du robot."""
-    return _request("DELETE", f"/media/sounds/{filename}")
+    return _request("DELETE", f"/media/sounds/{quote(filename)}")
 
 
 def upload_sound(filepath: str) -> dict:
@@ -169,14 +390,8 @@ def upload_sound(filepath: str) -> dict:
         f"Content-Type: {mime_type}\r\n\r\n"
     ).encode("utf-8") + file_content + f"\r\n--{boundary}--\r\n".encode("utf-8")
 
-    url = f"{REACHY_BASE_URL}/media/sounds/upload"
     req = urllib.request.Request(
-        url, data=body, method="POST",
+        f"{REACHY_BASE_URL}/media/sounds/upload", data=body, method="POST",
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
     )
-    try:
-        with urllib.request.urlopen(req, timeout=REACHY_UPLOAD_TIMEOUT) as resp:
-            resp_body = resp.read()
-            return json.loads(resp_body) if resp_body else {}
-    except (urllib.error.URLError, TimeoutError, ConnectionRefusedError) as e:
-        raise ReachyUnavailable(f"Upload son impossible ({e})") from e
+    return _send(req, REACHY_UPLOAD_TIMEOUT)
