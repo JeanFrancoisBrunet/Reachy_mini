@@ -35,15 +35,17 @@ Le robot expose nativement une API REST + WebSocket via son daemon embarqué (`h
 **Fenêtre toujours réactive.** Tous les appels réseau passent par un thread de travail unique : l'interface ne se fige jamais, et les ordres (interface ou agent) sont exécutés dans l'ordre d'arrivée. Une erreur de l'API (refus 404, 422…) est distinguée d'un robot injoignable, et une commande défaillante n'empêche pas l'exécution des suivantes.
 
 ## Fichiers
-| Fichier                  | Rôle                                                                                                                                                                       |
-|---                       |---                                                                                                                                                                         |
-| `pilotage_reachy_Pi5.py` | Appli Tkinter principale — onglets État / Tête / Antennes / Mouvements / Voix, splash de démarrage, polling de la file de commandes                                        |
-| `reachy_client.py`       | Client HTTP vers l'API REST du daemon (état, mouvements, pilotage continu, volumes, sons, mouvements enregistrés)                                                          |
-| `reachy_cmd.py`          | Pont en ligne de commande — valide puis écrit une commande dans la file JSON ; c'est le seul point que `agent_groq_ng.py` appelle                                          |
-| `reachy_camera.py`       | Capture de l'image de la caméra via le SDK officiel (WebRTC) et écriture dans un fichier JPEG ; lancé par l'onglet Caméra, ou à la main avec `--once` pour un test         |
-| `icons/reachy-mini.png`  | Image du splash de démarrage et icône de fenêtre                                                                                                                           |
-| `reachy_cmd_queue.json`  | File de commandes (générée automatiquement, pas versionnée — voir `.gitignore`)                                                                                            |
-| `images/`                | Photos (`reachy_AAAAMMJJ_HHMMSS.jpg`) et films (`reachy_film_AAAAMMJJ_HHMMSS.mp4`), enregistrés **uniquement sur clic** ; créé automatiquement, à mettre dans `.gitignore` |
+| Fichier                      | Rôle                                                                                                                                                                       |
+|---                           |---                                                                                                                                                                         |
+| `pilotage_reachy_Pi5.py`     | Appli Tkinter principale — onglets État / Tête / Antennes / Mouvements / Voix, splash de démarrage, polling de la file de commandes                                        |
+| `reachy_client.py`           | Client HTTP vers l'API REST du daemon (état, mouvements, pilotage continu, volumes, sons, mouvements enregistrés)                                                          |
+| `reachy_cmd.py`              | Pont en ligne de commande — valide puis écrit une commande dans la file JSON ; c'est le seul point que `agent_groq_ng.py` appelle                                          |
+| `reachy_camera.py`           | Capture de l'image de la caméra via le SDK officiel (WebRTC) et écriture dans un fichier JPEG ; lancé par l'onglet Caméra, ou à la main avec `--once` pour un test         |
+| `icons/reachy-mini.png`      | Image du splash de démarrage et icône de fenêtre                                                                                                                           |
+| `reachy_cmd_queue.json`      | File de commandes (générée automatiquement, pas versionnée — voir `.gitignore`)                                                                                            |
+| `images/`                    | Photos (`reachy_AAAAMMJJ_HHMMSS.jpg`) et films (`reachy_film_AAAAMMJJ_HHMMSS.mp4`), enregistrés **uniquement sur clic** ; créé automatiquement, à mettre dans `.gitignore` |
+| `voices/`                    | Modèles de voix Piper (`.onnx`) téléchargés ; à mettre dans `.gitignore`                                                                                                   |
+| `reachy_prononciations.json` | Facultatif : mots mal prononcés et leur écriture phonétique (`{"mot": "écriture phonétique"}`)                                                                             |
 
 ## Installation
 ```bash
@@ -54,7 +56,20 @@ source .venv/bin/activate
 pip install pillow          # pour le splash ; l'appli fonctionne aussi sans (repli texte)
 ```
 
-Placer une icône `reachy-mini.png` dans le dossier `icons/` du projet (facultatif — un splash texte de secours s'affiche sinon). `espeak-ng` doit être installé pour l'onglet Voix.
+Placer une icône `reachy-mini.png` dans le dossier `icons/` du projet (facultatif — un splash texte de secours s'affiche sinon). `espeak-ng` doit être installé pour l'onglet Voix (voix de repli).
+
+### Voix naturelle Piper (facultatif)
+Piper est un moteur de synthèse neuronal qui tourne en local sur le Pi5, sans connexion. Il s'installe dans le venv du projet (celui du SDK) et la synthèse se fait sur le Pi5 : le fichier son est ensuite envoyé au robot. Sauvegarder d'abord le venv, car `reachy_mini` impose la version d'`onnxruntime` :
+```bash
+venv/bin/pip freeze > ~/venv_reachy_freeze_AAAAMMJJ.txt
+venv/bin/pip install piper-tts
+venv/bin/pip check
+mkdir -p voices
+venv/bin/python -m piper.download_voices                                   # liste des voix
+venv/bin/python -m piper.download_voices fr_FR-siwis-medium --data-dir voices
+venv/bin/python -m piper -m fr_FR-siwis-medium --data-dir voices -f test.wav -- "Bonjour."
+```
+(remplacer `venv` par `.venv` selon le nom du dossier). L'onglet Voix propose ensuite « Piper (naturelle) » et la liste des voix présentes dans `voices/` ; sans Piper, eSpeak reste utilisé. Un mot mal prononcé se corrige en l'écrivant phonétiquement dans `reachy_prononciations.json` (le nom du robot est déjà corrigé par défaut), sans modifier le texte saisi.
 
 ### Caméra (facultatif)
 La caméra n'est pas exposée par l'API REST : l'image arrive par WebRTC et se lit avec le SDK officiel. Il faut donc, dans un environnement Python à part (par défaut `.venv` ou `venv` du projet) :
@@ -67,17 +82,19 @@ Tests sans l'interface : `<venv>/bin/python reachy_camera.py --once` doit enregi
 Le Reachy Mini doit être allumé, connecté au même réseau Wi-Fi que le Pi5, et résoluble via `reachy-mini.local`.
 
 ### Réglages facultatifs (variables d'environnement)
-| Variable                   | Rôle                                                                                | Défaut                                                                          |
-|---                         |---                                                                                  |---                                                                              |
-| `REACHY_BASE_URL`          | URL de base de l'API du daemon                                                      | `http://reachy-mini.local:8000/api`                                             |
-| `REACHY_QUEUE_FILE`        | Chemin de la file de commandes JSON                                                 | `reachy_cmd_queue.json` à côté des scripts                                      |
-| `REACHY_DEFAULT_DATASET`   | Jeu de mouvements enregistrés utilisé par défaut                                    | `pollen-robotics/reachy-mini-emotions-library`                                  |
-| `REACHY_IMAGES_DIR`        | Dossier des photos et des films enregistrés à la demande                            | `images/` à côté des scripts                                                    |
-| `REACHY_CAMERA_FILE`       | Image courante du flux (écrasée en continu, jamais conservée)                       | `reachy_camera_frame.jpg` dans le dossier temporaire du système                 |
-| `REACHY_APPS_FILE`         | Fichier JSON de la liste courte des applications validées                           | `reachy_apps_validees.json` à côté des scripts                                  |
-| `REACHY_GST_PLUGIN_PATH`   | Dossier des plugins GStreamer WebRTC, utilisé si `GST_PLUGIN_PATH` n'est pas défini | `/opt/gst-plugins-rs/lib`                                                       |
-| `REACHY_WEBRTC_LATENCY_MS` | Tampon de réception WebRTC (ms) appliqué par `reachy_camera.py`                     | `150`                                                                           |
-| `REACHY_SDK_PYTHON`        | Interpréteur Python du venv qui contient le SDK `reachy_mini`                       | `.venv/bin/python` ou `venv/bin/python` du projet, sinon l'interpréteur courant |
+| Variable                    | Rôle                                                                                | Défaut                                                                          |
+|---                          |---                                                                                  |---                                                                              |
+| `REACHY_BASE_URL`           | URL de base de l'API du daemon                                                      | `http://reachy-mini.local:8000/api`                                             |
+| `REACHY_QUEUE_FILE`         | Chemin de la file de commandes JSON                                                 | `reachy_cmd_queue.json` à côté des scripts                                      |
+| `REACHY_DEFAULT_DATASET`    | Jeu de mouvements enregistrés utilisé par défaut                                    | `pollen-robotics/reachy-mini-emotions-library`                                  |
+| `REACHY_IMAGES_DIR`         | Dossier des photos et des films enregistrés à la demande                            | `images/` à côté des scripts                                                    |
+| `REACHY_CAMERA_FILE`        | Image courante du flux (écrasée en continu, jamais conservée)                       | `reachy_camera_frame.jpg` dans le dossier temporaire du système                 |
+| `REACHY_APPS_FILE`          | Fichier JSON de la liste courte des applications validées                           | `reachy_apps_validees.json` à côté des scripts                                  |
+| `REACHY_VOICES_DIR`         | Dossier des modèles de voix Piper                                                   | `voices/` à côté des scripts                                                    |
+| `REACHY_PRONUNCIATION_FILE` | Fichier JSON des prononciations                                                     | `reachy_prononciations.json` à côté des scripts                                 |
+| `REACHY_GST_PLUGIN_PATH`    | Dossier des plugins GStreamer WebRTC, utilisé si `GST_PLUGIN_PATH` n'est pas défini | `/opt/gst-plugins-rs/lib`                                                       |
+| `REACHY_WEBRTC_LATENCY_MS`  | Tampon de réception WebRTC (ms) appliqué par `reachy_camera.py`                     | `150`                                                                           |
+| `REACHY_SDK_PYTHON`         | Interpréteur Python du venv qui contient le SDK `reachy_mini`                       | `.venv/bin/python` ou `venv/bin/python` du projet, sinon l'interpréteur courant |
 
 Aucun chemin personnel n'est codé en dur : les scripts retrouvent leur dossier eux-mêmes.
 
@@ -96,7 +113,7 @@ Pour un lancement automatique à l'ouverture de session, ajouter un fichier `.de
 - **Mouvements** — liste des mouvements d'un jeu de mouvements enregistrés du robot, lecture par double-clic, arrêt. **▶ Jouer** avec « Au hasard » coché joue un mouvement tiré au hasard (différent du précédent). Le bouton **🔁 Répéter** relance le mouvement sélectionné dès qu'il est terminé, après une pause réglable (0 à 30 s) ; la case « Au hasard dans la liste » enchaîne des mouvements différents (la sélection est effacée et l'ancien choix exclu du premier tirage). Le mouvement en cours est surligné dans la liste. Tout bouton Stop (ou la commande `stop` de l'agent) interrompt la boucle
 - **Caméra** — image en direct de la caméra du robot (`▶ Démarrer` / `⏹ Arrêter`) avec **📷 Enregistrer une photo** et **⏺ Enregistrer un film** (MP4 H.264 via `ffmpeg`, à installer : `sudo apt install ffmpeg`) ; photos et films ne sont créés que sur clic, dans le dossier `images/`. L'image courante du flux n'est écrite que dans le dossier temporaire du système. Le flux n'est actif que sur demande. Si plus aucune nouvelle image n'arrive, un avertissement s'affiche sous l'image et le script se reconnecte seul après 10 s ; son journal est `reachy_camera_frame.jpg.log` dans le dossier temporaire du système (`/tmp/reachy_camera_<identifiant utilisateur>/`)
 - **Apps** — liste, démarrage et arrêt des applications installées sur le robot (dont l'app de conversation, bouton **💬 Conversation**) et état de l'application en cours. La liste complète du robot contient plusieurs centaines d'applications, dont la plupart sont seulement publiées en ligne et **non installées** : les démarrer renvoie une erreur 500. La case « Installées seulement (au listage) » (cochée par défaut) ne liste que celles installées sur le robot (`GET /api/apps/list-available/installed`) ; l'installation se fait depuis le tableau de bord du robot, pas depuis cette appli, car elle modifie `apps_venv` (voir la maintenance ci-dessous). L'onglet affiche par défaut une **liste courte d'applications validées** (case « Validées seulement », fichier `reachy_apps_validees.json` à côté des scripts, modifiable par `REACHY_APPS_FILE`). **★ Valider** ajoute l'application sélectionnée, **✖ Retirer** l'enlève ; un champ de filtre aide à chercher dans la liste complète. En cas d'erreur de l'API (par exemple 500), le message complet du daemon s'affiche dans la zone d'état de l'onglet. Une application démarrée prend la main sur le robot ; l'app de conversation utilise très probablement un service en ligne, à configurer dans l'application elle-même
-- **Voix** — synthèse (`espeak-ng`) → envoi → lecture sur le haut-parleur du robot, curseurs de volume haut-parleur et micro, chaque phrase est envoyée sous un nom horodaté (`reachy_speak_AAAAMMJJ_HHMMSS_mmm.wav`) et **conservée** : la liste « Phrases gardées » permet de la rejouer par double-clic sans nouvelle synthèse (les 30 dernières sont gardées, les plus anciennes supprimées du robot). Le bouton « 🧹 Effacer le texte » vide la zone de saisie. « 🗑️ Nettoyer les sons » supprime tous les fichiers `reachy_speak_*` du robot ; la liste des sons du robot se joue aussi par double-clic. L'écoute du micro en direct n'est pas disponible via l'API REST : elle passera par le pipeline WebRTC
+- **Voix** — synthèse (Piper « naturelle » avec choix de la voix, ou `espeak-ng` « robotique ») → envoi → lecture sur le haut-parleur du robot, curseurs de volume haut-parleur et micro, chaque phrase est envoyée sous un nom horodaté (`reachy_speak_AAAAMMJJ_HHMMSS_mmm.wav`) et **conservée** : la liste « Phrases gardées » permet de la rejouer par double-clic sans nouvelle synthèse (les 30 dernières sont gardées, les plus anciennes supprimées du robot). Le bouton « 🧹 Effacer le texte » vide la zone de saisie. « 🗑️ Nettoyer les sons » supprime tous les fichiers `reachy_speak_*` du robot ; la liste des sons du robot se joue aussi par double-clic. L'écoute du micro en direct n'est pas disponible via l'API REST : elle passera par le pipeline WebRTC
 
 ## Intégration avec agent_groq_ng.py
 
@@ -178,7 +195,7 @@ Le SDK `reachy_mini` doit rester **à la même version dans les deux environneme
 
 ## Roadmap
 - [ ] Valider en direct sur le robot le pilotage continu (`set_target`), l'arrêt des mouvements, les volumes, la répétition des mouvements, la caméra et le démarrage des applications
-- [ ] Voix plus naturelle : synthèse neuronale locale (Piper) à la place d'`espeak-ng`, ou usage de l'app de conversation
+- [x] Voix plus naturelle : synthèse neuronale locale Piper (la voix de l'app de conversation n'est pas réutilisable : elle est produite par un service vocal temps réel, sans interface de synthèse seule)
 - [ ] Confirmer le jeu de mouvements par défaut avec l'onglet Mouvements (bouton « Lister »)
 - [ ] Vérifier l'accès réseau au micro depuis le Pi5 (SDK) ou prévoir un script compagnon sur le CM4
 - [ ] Ajouter l'écoute : STT (Faster-Whisper, réutilisé depuis [Studio_Audio](../Studio_Audio)) → Groq → TTS (eSpeak/MBROLA, réutilisé depuis [eSpeak](../eSpeak))

@@ -14,7 +14,7 @@
 #                        des mouvements enregistrés du robot
 #  - Onglet Caméra     : image du robot (script compagnon reachy_camera.py, SDK officiel en WebRTC)
 #  - Onglet Apps       : démarrage / arrêt des applications du robot (conversation, danse…)
-#  - Onglet Voix       : synthèse (espeak-ng) → upload → lecture sur le haut-parleur du robot,
+#  - Onglet Voix       : synthèse (Piper, ou espeak-ng en repli) → upload → lecture sur le haut-parleur du robot,
 #                        volumes haut-parleur / micro
 #                        (micro/écoute en direct : pas encore possible via l'API REST du daemon,
 #                        passera par le pipeline WebRTC ~/gst-plugins-rs déjà validé pour la caméra)
@@ -29,8 +29,11 @@
 #  Auteur : Jean-François BRUNET – JFBConseils – Aout 2026 (mise à jour novembre 2026)
 # =============================================================================
 
+import glob
 import json
 import os
+import re
+import sys
 import fcntl
 import queue
 import random
@@ -68,7 +71,12 @@ SPLASH_DURATION_MS = 2500
 ICON_DIR   = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
 SPLASH_IMG = os.path.join(ICON_DIR, "reachy-mini.png")
 
-# ─── VOIX (espeak-ng) ───
+# ─── VOIX (Piper, ou espeak-ng en repli) ───
+VOICES_DIR = os.environ.get("REACHY_VOICES_DIR") or os.path.join(HERE, "voices")  # modèles Piper (.onnx)
+PIPER_DEFAULT_VOICE = "fr_FR-siwis-medium"
+PRONUNCIATION_FILE = os.environ.get("REACHY_PRONUNCIATION_FILE") or os.path.join(HERE, "reachy_prononciations.json")
+# Mots que la synthèse prononce mal → écriture phonétique à lui donner (complété par PRONUNCIATION_FILE)
+DEFAULT_PRONUNCIATIONS = {"Reachy": "Ritchi"}
 # Voix française par défaut ; remplace config MBROLA (ex. "-v mb-fr1").
 ESPEAK_VOICE = "fr"
 SPEAK_PREFIX = "reachy_speak_"
@@ -119,9 +127,10 @@ def describe_error(e: Exception) -> str:
         return str(e)
     if isinstance(e, subprocess.CalledProcessError):
         err = (e.stderr or b"").decode("utf-8", "replace").strip()
-        return f"espeak-ng a échoué ({err or 'code ' + str(e.returncode)})"
+        err = " ".join(l for l in err.splitlines() if "onnxruntime" not in l).strip()[-300:]
+        return f"La synthèse vocale a échoué ({err or 'code ' + str(e.returncode)})"
     if isinstance(e, subprocess.TimeoutExpired):
-        return "espeak-ng a dépassé le délai."
+        return "La synthèse vocale a dépassé le délai."
     if isinstance(e, FileNotFoundError):
         return f"Fichier ou programme introuvable ({e.filename or e})"
     return f"{type(e).__name__} : {e}"
@@ -1184,6 +1193,32 @@ class PilotageReachyApp(tk.Tk):
         )
         self.voix_text.pack(fill="x", pady=(4, 8))
 
+        engine_row = tk.Frame(frame, bg=BG_PANEL)
+        engine_row.pack(fill="x", pady=(0, 8))
+        voices = self._piper_voices()
+        ready = bool(voices) and self._piper_importable()
+        self.engine_var = tk.StringVar(value="piper" if ready else "espeak")
+        self.voice_var = tk.StringVar(value=PIPER_DEFAULT_VOICE if PIPER_DEFAULT_VOICE in voices
+                                      else (voices[0] if voices else ""))
+        tk.Label(engine_row, text="Voix :", font=FONT_SMALL, fg=COLOR_WHITE, bg=BG_PANEL).pack(side="left", padx=4)
+        for text, value in (("Piper (naturelle)", "piper"), ("eSpeak (robotique)", "espeak")):
+            tk.Radiobutton(
+                engine_row, text=text, value=value, variable=self.engine_var,
+                state="normal" if (value == "espeak" or ready) else "disabled",
+                font=FONT_SMALL, fg=COLOR_WHITE, bg=BG_PANEL, selectcolor=BG_MAIN,
+                activebackground=BG_PANEL, activeforeground=COLOR_GOLD,
+            ).pack(side="left", padx=6)
+        self.voice_combo = ttk.Combobox(engine_row, textvariable=self.voice_var, values=voices,
+                                        state="readonly" if voices else "disabled", width=26, font=FONT_SMALL)
+        self.voice_combo.pack(side="left", padx=6)
+        if not ready:
+            tk.Label(engine_row, text="Piper non installé (voir ReadMe)", font=FONT_SMALL,
+                     fg=COLOR_GRAY, bg=BG_PANEL).pack(side="left", padx=6)
+        # Copie lisible par le thread de travail (les variables Tk ne se lisent que dans le thread de l'interface)
+        self._voice_cfg = (self.engine_var.get(), self.voice_var.get())
+        for var in (self.engine_var, self.voice_var):
+            var.trace_add("write", lambda *_: self._update_voice_cfg())
+
         btn_row = tk.Frame(frame, bg=BG_PANEL)
         btn_row.pack(fill="x", pady=(0, 8))
         tk.Button(btn_row, text="🗣️ Parler", command=self._do_speak, **BTN_KW).pack(side="left", padx=4)
@@ -1262,15 +1297,49 @@ class PilotageReachyApp(tk.Tk):
             self._set_status("Rien à dire : le champ de texte est vide.", ok=False)
             return
         self._set_status("Synthèse vocale en cours…", ok=True)
+        cfg = self._voice_cfg
         self._submit(
-            lambda: self._speak_job(text),
+            lambda: self._speak_job(text, cfg),
             on_ok=lambda _: (self._fill_spoken(), self._set_status("Le robot parle.", ok=True)),
             on_err=lambda e: self._set_status(f"Échec de la parole : {describe_error(e)}", ok=False),
         )
 
-    def _speak_job(self, text: str):
+    @staticmethod
+    def _piper_voices() -> list:
+        """Voix Piper présentes dans le dossier des modèles."""
+        return sorted(os.path.basename(p)[:-5] for p in glob.glob(os.path.join(VOICES_DIR, "*.onnx")))
+
+    @staticmethod
+    def _piper_importable() -> bool:
+        """Piper est-il installé dans l'environnement qui sert à le lancer (celui du SDK) ?"""
+        python = rc.SDK_PYTHON
+        if os.path.realpath(python) == os.path.realpath(sys.executable):
+            import importlib.util
+            return importlib.util.find_spec("piper") is not None
+        venv = os.path.dirname(os.path.dirname(python))
+        return bool(glob.glob(os.path.join(venv, "lib", "python*", "site-packages", "piper")))
+
+    def _update_voice_cfg(self):
+        self._voice_cfg = (self.engine_var.get(), self.voice_var.get())
+
+    @staticmethod
+    def _apply_pronunciations(text: str) -> str:
+        """Remplace les mots mal prononcés par leur écriture phonétique (mots entiers, casse ignorée)."""
+        table = dict(DEFAULT_PRONUNCIATIONS)
+        try:
+            with open(PRONUNCIATION_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                table.update({str(k): str(v) for k, v in data.items() if k})
+        except (OSError, ValueError):
+            pass
+        for word, spoken in table.items():
+            text = re.sub(rf"\b{re.escape(word)}\b", lambda _m, s=spoken: s, text, flags=re.IGNORECASE)
+        return text
+
+    def _speak_job(self, text: str, cfg=None):
         """Synthèse, envoi et lecture — exécuté dans le thread de travail."""
-        tmp_path = self._synthesize_to_wav(text)
+        tmp_path = self._synthesize_to_wav(text, cfg or getattr(self, "_voice_cfg", ("espeak", "")))
         try:
             filename = os.path.basename(tmp_path)
             rc.upload_sound(tmp_path)
@@ -1289,17 +1358,27 @@ class PilotageReachyApp(tk.Tk):
             except rc.ReachyError:
                 pass  # nettoyage manuel possible
 
-    def _synthesize_to_wav(self, text: str) -> str:
-        """Génère un .wav horodaté dans un dossier temporaire via espeak-ng ; renvoie son chemin.
+    def _synthesize_to_wav(self, text: str, cfg=("espeak", "")) -> str:
+        """Génère un .wav horodaté dans un dossier temporaire (Piper ou espeak-ng) ; renvoie son chemin.
         Chaque phrase a son propre nom, donc aucun fichier n'en écrase un autre sur le robot."""
+        engine, voice = cfg
         folder = tempfile.mkdtemp(prefix="reachy_tts_")
         stamp = time.strftime("%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}"
         tmp_path = os.path.join(folder, f"{SPEAK_PREFIX}{stamp}.wav")
         try:
-            subprocess.run(
-                ["espeak-ng", "-v", ESPEAK_VOICE, "-w", tmp_path, text],
-                check=True, capture_output=True, timeout=15,
-            )
+            if engine == "piper" and voice:
+                subprocess.run(
+                    [rc.SDK_PYTHON, "-m", "piper", "-m", voice, "--data-dir", VOICES_DIR, "-f", tmp_path,
+                     "--", self._apply_pronunciations(text)],
+                    check=True, capture_output=True, timeout=90,
+                )
+                if not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) < 100:
+                    raise RuntimeError("Piper n'a produit aucun son")
+            else:
+                subprocess.run(
+                    ["espeak-ng", "-v", ESPEAK_VOICE, "-w", tmp_path, text],
+                    check=True, capture_output=True, timeout=15,
+                )
         except Exception:
             shutil.rmtree(folder, ignore_errors=True)
             raise
@@ -1438,7 +1517,8 @@ class PilotageReachyApp(tk.Tk):
             self._stop_repeat()
             job = rc.stop_all_moves
         elif action == "speak":
-            job = lambda: self._speak_job(args)
+            cfg = self._voice_cfg
+            job = lambda: self._speak_job(args, cfg)
         else:
             self._set_status(f"Commande inconnue reçue : {action}", ok=False)
             return
