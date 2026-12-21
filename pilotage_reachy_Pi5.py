@@ -1212,7 +1212,11 @@ class PilotageReachyApp(tk.Tk):
                                         state="readonly" if voices else "disabled", width=26, font=FONT_SMALL)
         self.voice_combo.pack(side="left", padx=6)
         if not ready:
-            tk.Label(engine_row, text="Piper non installé (voir ReadMe)", font=FONT_SMALL,
+            if voices:
+                why = "Piper introuvable dans " + os.path.dirname(os.path.dirname(rc.SDK_PYTHON))
+            else:
+                why = "Aucune voix dans " + VOICES_DIR
+            tk.Label(engine_row, text=why + " (voir ReadMe)", font=FONT_SMALL,
                      fg=COLOR_GRAY, bg=BG_PANEL).pack(side="left", padx=6)
         # Copie lisible par le thread de travail (les variables Tk ne se lisent que dans le thread de l'interface)
         self._voice_cfg = (self.engine_var.get(), self.voice_var.get())
@@ -1311,13 +1315,18 @@ class PilotageReachyApp(tk.Tk):
 
     @staticmethod
     def _piper_importable() -> bool:
-        """Piper est-il installé dans l'environnement qui sert à le lancer (celui du SDK) ?"""
-        python = rc.SDK_PYTHON
-        if os.path.realpath(python) == os.path.realpath(sys.executable):
-            import importlib.util
-            return importlib.util.find_spec("piper") is not None
-        venv = os.path.dirname(os.path.dirname(python))
-        return bool(glob.glob(os.path.join(venv, "lib", "python*", "site-packages", "piper")))
+        """Piper est-il installé dans l'environnement qui sert à le lancer (celui du SDK) ?
+        On interroge cet interpréteur lui-même : comparer des chemins ne suffit pas, car l'interpréteur
+        d'un venv est un lien vers le même Python système que celui de l'appli."""
+        try:
+            done = subprocess.run(
+                [rc.SDK_PYTHON, "-c",
+                 "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('piper') else 1)"],
+                capture_output=True, timeout=20,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return done.returncode == 0
 
     def _update_voice_cfg(self):
         self._voice_cfg = (self.engine_var.get(), self.voice_var.get())
