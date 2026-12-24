@@ -347,6 +347,30 @@ def stop_current_app() -> dict:
     return _request("POST", "/apps/stop-current-app", timeout=REACHY_APPS_TIMEOUT)
 
 
+def _job_id(res, action: str) -> str:
+    job = res.get("job_id") if isinstance(res, dict) else None
+    if not job:
+        raise ReachyError(f"Réponse inattendue du daemon pour {action} (pas d'identifiant de tâche) : {res!r}")
+    return str(job)
+
+
+def install_app(app_info: dict) -> str:
+    """Lance l'installation d'une application publiée en ligne (Space Hugging Face) ; renvoie l'identifiant
+    de la tâche de fond (suivi : `job_status`). `app_info` est l'entrée telle que renvoyée par `list_apps`."""
+    return _job_id(_request("POST", "/apps/install", app_info, timeout=REACHY_APPS_TIMEOUT), "l'installation")
+
+
+def remove_app(app_name: str) -> str:
+    """Lance la désinstallation d'une application installée ; renvoie l'identifiant de la tâche de fond."""
+    return _job_id(_request("POST", f"/apps/remove/{quote(app_name)}", timeout=REACHY_APPS_TIMEOUT),
+                   "la désinstallation")
+
+
+def job_status(job_id: str) -> dict:
+    """État d'une tâche de fond : {"command", "status" (pending / in_progress / done / failed), "logs": [...]}."""
+    return _request("GET", f"/apps/job-status/{quote(job_id)}", timeout=REACHY_APPS_TIMEOUT)
+
+
 # =============================================================================
 #  VOLUME (POST /api/volume/...)
 # =============================================================================

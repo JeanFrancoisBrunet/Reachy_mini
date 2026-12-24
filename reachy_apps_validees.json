@@ -2,6 +2,7 @@
   "validees": [
     "reachy_mini_conversation_app",
     "reachy_mini_radio",
-    "reachy_mini_testbench"
+    "reachy_mini_testbench",
+    "reachy_radio_dancer"
   ]
 }

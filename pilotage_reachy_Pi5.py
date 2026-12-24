@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # =============================================================================
 #  pilotage_reachy_Pi5.py
-#  Raspberry Pi 5 (16 Go RAM, SSD NVMe 256 Go, OS Bookworm)
+#  Raspberry Pi 5 (16 Go RAM, SSD NVMe 1 To, OS Bookworm)
 #
 #  Appli Tkinter de pilotage du Reachy Mini Wireless, (raccourci bureau / autostart).
 #  Ne dépend pas d'agent_groq_ng.py et n'est jamais lancée par lui.
@@ -26,7 +26,8 @@
 #
 #  Réveil auto au lancement : wake_up() + enable_motors()
 #
-#  Auteur : Jean-François BRUNET – JFBConseils – Aout 2026 (mise à jour novembre 2026)
+#  Auteur : Jean-François BRUNET – JFBConseils – Aout 2026 
+#  Rev.   : Décembre 2026 ; 
 # =============================================================================
 
 import glob
@@ -60,7 +61,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 APPS_VALID_FILE = os.environ.get("REACHY_APPS_FILE", os.path.join(HERE, "reachy_apps_validees.json"))
 WAKE_ATTEMPTS = 6           # tentatives de réveil (le daemon peut ne pas être prêt au lancement)
 WAKE_RETRY_DELAY_S = 3      # secondes entre deux tentatives
-LOOK_DURATION = 0.3   # secondes — mouvement de tête plus réactif qu'avant (était 0.8)
+LOOK_DURATION = 0.3         # secondes — mouvement de tête plus réactif qu'avant (était 0.8)
 LOOK_COOLDOWN_MS = int(LOOK_DURATION * 1000) + 50  # désactive les boutons le temps du mouvement
 
 # Amplitude maximale (±, en degrés) des curseurs de pilotage continu
@@ -216,7 +217,7 @@ class PilotageReachyApp(tk.Tk):
         self._worker.start()
 
         self._head_buttons = []        # remplis dans _build_tab_tete, pour le cooldown
-        self._spoken = []  # [(nom de fichier sur le robot, texte)] ; modifié seulement par le thread de travail
+        self._spoken = []              # [(nom de fichier sur le robot, texte)] ; modifié seulement par le thread de travail
         self._target_dirty = False     # un curseur a bougé : une cible est à envoyer
         self._target_inflight = False  # une cible est en cours d'envoi
         self._state_inflight = False   # une lecture d'état est en cours
@@ -996,6 +997,9 @@ class PilotageReachyApp(tk.Tk):
         # Liste courte : seules les applications validées par l'utilisateur sont proposées par défaut
         self._apps_all = []
         self._apps_view = []
+        self._apps_installed = None  # noms installés sur le robot (None tant que la liste n'a pas été lue)
+        self._apps_entries = {}      # nom -> entrées complètes de la liste en ligne (nécessaires pour installer)
+        self._apps_job_active = False  # une installation / désinstallation est en cours
         self._apps_valid = self._load_valid_apps()
         filt = tk.Frame(frame, bg=BG_PANEL)
         filt.pack(fill="x", pady=(0, 6))
@@ -1021,6 +1025,15 @@ class PilotageReachyApp(tk.Tk):
         tk.Entry(filt, textvariable=self.apps_filter, width=18, font=FONT_SMALL, bg=BG_MAIN, fg=COLOR_WHITE,
                  insertbackground=COLOR_WHITE, relief="flat").pack(side="left")
 
+        manage = tk.Frame(frame, bg=BG_PANEL)
+        manage.pack(fill="x", pady=(0, 6))
+        tk.Button(manage, text="⬇ Installer sur le robot", command=self._install_selected_app, **BTN_KW).pack(
+            side="left", padx=4)
+        tk.Button(manage, text="🗑 Désinstaller", command=self._uninstall_selected_app, **BTN_KW).pack(
+            side="left", padx=4)
+        tk.Label(manage, text="Installer : décochez « Installées seulement », « Lister », choisissez une application grise.",
+                 font=FONT_SMALL, fg=COLOR_GRAY, bg=BG_PANEL).pack(side="left", padx=8)
+
         self.apps_list = tk.Listbox(
             frame, height=8, bg=BG_MAIN, fg=COLOR_WHITE, font=FONT_SMALL,
             relief="flat", bd=0, selectbackground="#353a50",
@@ -1042,13 +1055,29 @@ class PilotageReachyApp(tk.Tk):
         ).pack(anchor="w", pady=(8, 0))
 
     @staticmethod
-    def _app_names(result) -> list:
-        """Noms d'applications extraits de la réponse de l'API (liste, ou objet contenant une liste)."""
+    def _app_items(result) -> list:
+        """Éléments bruts de la réponse de l'API (liste, ou objet contenant une liste)."""
         if isinstance(result, dict):
             lists = [v for v in result.values() if isinstance(v, list)]
             result = lists[0] if lists else []
+        return list(result or [])
+
+    @classmethod
+    def _app_entries(cls, result) -> dict:
+        """Entrées complètes regroupées par nom : plusieurs auteurs publient sous le même nom."""
+        entries = {}
+        for item in cls._app_items(result):
+            if isinstance(item, dict):
+                name = item.get("name") or item.get("id") or item.get("app_name")
+                if name:
+                    entries.setdefault(str(name), []).append(item)
+        return entries
+
+    @classmethod
+    def _app_names(cls, result) -> list:
+        """Noms d'applications extraits de la réponse de l'API (liste, ou objet contenant une liste)."""
         names = []
-        for item in result or []:
+        for item in cls._app_items(result):
             if isinstance(item, str):
                 names.append(item)
             elif isinstance(item, dict):
@@ -1059,16 +1088,28 @@ class PilotageReachyApp(tk.Tk):
 
     def _list_apps(self):
         self._set_status("Lecture de la liste des applications…", ok=True)
-        source = "installed" if self.apps_installed_only.get() else None
-        self._submit(lambda: rc.list_apps(source), on_ok=self._fill_apps, on_err=self._apps_error)
+        installed_only = self.apps_installed_only.get()
+        self._submit(lambda: self._read_apps(installed_only), on_ok=self._fill_apps, on_err=self._apps_error)
+
+    def _read_apps(self, installed_only: bool):
+        """Thread de travail : (applications à afficher, noms des applications installées, entrées complètes)."""
+        installed = self._app_names(rc.list_apps("installed"))
+        if installed_only:
+            return installed, installed, {}
+        everything = rc.list_apps()
+        return self._app_names(everything), installed, self._app_entries(everything)
 
     def _fill_apps(self, result):
-        names = self._app_names(result)
+        names, installed, entries = result
+        self._apps_installed = set(installed)
+        self._apps_entries = entries
         self._apps_all = sorted(set(names), key=str.lower)  # plusieurs auteurs publient sous le même nom
         self._refresh_apps_view()
+        not_installed = sum(1 for n in self._apps_all if n not in self._apps_installed)
         self._set_status(
             f"{len(self._apps_all)} application(s) distincte(s) ({len(names)} entrées), "
-            f"{len(self._apps_valid)} validée(s).", ok=True)
+            f"{len(self._apps_installed)} installée(s), {len(self._apps_valid)} validée(s)"
+            + (f" ; {not_installed} non installée(s), en gris." if not_installed else "."), ok=True)
 
     # ---------- Liste courte des applications validées ----------
     @staticmethod
@@ -1097,9 +1138,11 @@ class PilotageReachyApp(tk.Tk):
         query = self.apps_filter.get().strip().lower()
         self._apps_view = [n for n in base if query in n.lower()]
         self.apps_list.delete(0, "end")
-        for name in self._apps_view:
+        for i, name in enumerate(self._apps_view):
             mark = "★ " if name in self._apps_valid else "  "
             self.apps_list.insert("end", mark + name)
+            if self._apps_installed is not None and name not in self._apps_installed:
+                self.apps_list.itemconfig(i, fg=COLOR_GRAY)  # publiée en ligne, pas installée : ne démarrera pas
 
     def _selected_app_name(self):
         selection = self.apps_list.curselection()
@@ -1131,6 +1174,13 @@ class PilotageReachyApp(tk.Tk):
         self._set_status(f"« {name} » retirée de la liste validée.", ok=True)
 
     def _start_app(self, name: str):
+        if self._apps_installed is not None and name not in self._apps_installed:
+            message = (f"« {name} » n'est pas installée sur le robot : démarrage non envoyé (le daemon répondrait "
+                       "par une erreur 500). Les applications grisées sont seulement publiées en ligne ; "
+                       "l'installation se fait depuis le tableau de bord du robot, puis « Lister ».")
+            self._set_status(message, ok=False)
+            self._show_app_text(message)
+            return
         self._set_status(f"Démarrage de {name}…", ok=True)
         self._submit(
             lambda: rc.start_app(name),
@@ -1148,6 +1198,146 @@ class PilotageReachyApp(tk.Tk):
 
     def _start_conversation(self):
         self._start_app(CONVERSATION_APP)
+
+    # ---------- Installation / désinstallation (tâches de fond du daemon) ----------
+    @staticmethod
+    def _confirm(title: str, text: str) -> bool:
+        from tkinter import messagebox  # import tardif : la boîte de dialogue n'est utile qu'à ce moment-là
+        return bool(messagebox.askyesno(title, text))
+
+    def _apps_info(self, message: str, ok: bool = False):
+        self._set_status(message, ok=ok)
+        self._show_app_text(message)
+
+    def _install_selected_app(self):
+        name = self._selected_app_name()
+        if not name:
+            self._apps_info("Sélectionnez d'abord une application dans la liste.")
+            return
+        if self._apps_job_active:
+            self._apps_info("Une installation ou une désinstallation est déjà en cours : attendez sa fin.")
+            return
+        if self._apps_installed is not None and name in self._apps_installed:
+            self._apps_info(f"« {name} » est déjà installée sur le robot.", ok=True)
+            return
+        entries = [e for e in self._apps_entries.get(name, []) if str(e.get("source_kind", "")) == "hf_space"]
+        if not entries:
+            self._apps_info(
+                f"« {name} » : aucune entrée installable. Décochez « Installées seulement », cliquez sur « Lister », "
+                "puis choisissez une application grise (seuls les Spaces Hugging Face s'installent depuis ici).")
+            return
+        if len(entries) == 1:
+            self._confirm_install(name, entries[0])
+        else:
+            self._choose_entry(name, entries, lambda entry: self._confirm_install(name, entry))
+
+    def _entry_label(self, entry: dict) -> str:
+        url = entry.get("url") or ""
+        desc = str(entry.get("description") or "").strip().replace("\n", " ")
+        return (url + ("  —  " + desc[:70] if desc else "")).strip() or str(entry.get("name"))
+
+    def _choose_entry(self, name: str, entries: list, on_choice):
+        """Plusieurs auteurs publient une application sous le même nom : on choisit laquelle installer."""
+        win = tk.Toplevel(self)
+        win.title(f"Quelle version de « {name} » ?")
+        win.configure(bg=BG_PANEL)
+        win.transient(self)
+        tk.Label(win, text=f"{len(entries)} publications portent ce nom. Choisissez l'auteur (adresse) à installer :",
+                 font=FONT_SMALL, fg=COLOR_WHITE, bg=BG_PANEL).pack(anchor="w", padx=10, pady=(10, 4))
+        box = tk.Listbox(win, height=min(12, len(entries)), width=90, bg=BG_MAIN, fg=COLOR_WHITE, font=FONT_SMALL,
+                         relief="flat", exportselection=False)
+        for entry in entries:
+            box.insert("end", self._entry_label(entry))
+        box.selection_set(0)
+        box.pack(padx=10, pady=4, fill="both", expand=True)
+
+        def ok():
+            picked = box.curselection()
+            win.destroy()
+            if picked:
+                on_choice(entries[picked[0]])
+
+        row = tk.Frame(win, bg=BG_PANEL)
+        row.pack(pady=(4, 10))
+        tk.Button(row, text="Installer cette version", command=ok, **BTN_KW).pack(side="left", padx=6)
+        tk.Button(row, text="Annuler", command=win.destroy, **BTN_KW).pack(side="left", padx=6)
+
+    def _confirm_install(self, name: str, entry: dict):
+        text = (f"Installer « {name} » sur le robot ?\n\n{self._entry_label(entry)}\n\n"
+                "L'installation télécharge l'application et ses paquets Python dans l'environnement des applications "
+                "du robot (apps_venv), partagé par toutes les applications. Elle peut durer plusieurs minutes et, si "
+                "elle impose des versions incompatibles, perturber des applications qui fonctionnent.\n\n"
+                "Conseil : sauvegardez d'abord cet environnement (voir « Maintenance du robot » du ReadMe).\n\n"
+                "Continuer ?")
+        if not self._confirm("Installer une application", text):
+            self._apps_info("Installation annulée.", ok=True)
+            return
+        self._apps_job_active = True
+        self._apps_info(f"Installation de « {name} » demandée au robot…", ok=True)
+        self._submit(lambda: rc.install_app(entry),
+                     on_ok=lambda job: self._poll_job(job, "installation", name),
+                     on_err=self._job_failed)
+
+    def _uninstall_selected_app(self):
+        name = self._selected_app_name()
+        if not name:
+            self._apps_info("Sélectionnez d'abord une application dans la liste.")
+            return
+        if self._apps_job_active:
+            self._apps_info("Une installation ou une désinstallation est déjà en cours : attendez sa fin.")
+            return
+        if self._apps_installed is None:
+            self._apps_info("Cliquez d'abord sur « Lister » pour connaître les applications installées.")
+            return
+        if name not in self._apps_installed:
+            self._apps_info(f"« {name} » n'est pas installée sur le robot : rien à désinstaller.", ok=True)
+            return
+        if not self._confirm("Désinstaller une application",
+                             f"Désinstaller « {name} » du robot ?\n\nSi elle est en cours d'exécution, arrêtez-la "
+                             "d'abord. Vous pourrez la réinstaller plus tard depuis cet onglet."):
+            self._apps_info("Désinstallation annulée.", ok=True)
+            return
+        self._apps_job_active = True
+        self._apps_info(f"Désinstallation de « {name} » demandée au robot…", ok=True)
+        self._submit(lambda: rc.remove_app(name),
+                     on_ok=lambda job: self._poll_job(job, "désinstallation", name),
+                     on_err=self._job_failed)
+
+    def _job_failed(self, e: Exception):
+        self._apps_job_active = False
+        self._apps_error(e)
+
+    def _poll_job(self, job_id: str, what: str, name: str, tries: int = 0):
+        """Interroge la tâche de fond toutes les 2 s jusqu'à sa fin (15 min au plus)."""
+        if tries > 450:
+            self._apps_job_active = False
+            self._apps_info(f"{what.capitalize()} de « {name} » : toujours en cours après 15 minutes. Elle continue "
+                            "sur le robot ; cliquez sur « Lister » plus tard pour vérifier.")
+            return
+        self._submit(
+            lambda: rc.job_status(job_id),
+            on_ok=lambda info: self._job_progress(info, job_id, what, name, tries),
+            on_err=self._job_failed,
+        )
+
+    def _job_progress(self, info, job_id: str, what: str, name: str, tries: int):
+        info = info if isinstance(info, dict) else {}
+        status = str(info.get("status", "")).lower()
+        logs = [str(line) for line in (info.get("logs") or [])]
+        tail = "\n".join(logs[-15:])
+        if status == "done":
+            self._apps_job_active = False
+            self._set_status(f"{what.capitalize()} de « {name} » terminée.", ok=True)
+            self._show_app_text(f"{what.capitalize()} de « {name} » terminée.\n\n{tail}")
+            self._list_apps()  # met à jour la liste des applications installées
+        elif status == "failed":
+            self._apps_job_active = False
+            self._set_status(f"{what.capitalize()} de « {name} » échouée (détail dans l'onglet).", ok=False)
+            self._show_app_text(f"{what.capitalize()} de « {name} » échouée.\n\n{tail}")
+        else:
+            self._set_status(f"{what.capitalize()} de « {name} » en cours…", ok=True)
+            self._show_app_text(f"{what.capitalize()} de « {name} » en cours…\n\n{tail}")
+            self.after(2000, lambda: self._poll_job(job_id, what, name, tries + 1))
 
     def _stop_app(self):
         self._submit(
