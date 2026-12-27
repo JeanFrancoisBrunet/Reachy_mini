@@ -122,6 +122,13 @@ SCALE_KW = dict(
 #  OUTILS
 # =============================================================================
 
+def wrap_to_width(label, margin: int = 16):
+    """Le texte du label revient à la ligne selon la largeur réelle de la fenêtre (et non une largeur fixe).
+    Le label doit être placé avec fill="x"."""
+    label.bind("<Configure>", lambda e: label.configure(wraplength=max(200, e.width - margin)))
+    return label
+
+
 def describe_error(e: Exception) -> str:
     """Message lisible pour une erreur survenue dans le thread de travail."""
     if isinstance(e, rc.ReachyError):
@@ -1011,7 +1018,7 @@ class PilotageReachyApp(tk.Tk):
         ).pack(side="left", padx=4)
         self.apps_installed_only = tk.BooleanVar(value=True)
         tk.Checkbutton(
-            filt, text="Installées seulement (au listage)", variable=self.apps_installed_only,
+            filt, text="Installées seulement", variable=self.apps_installed_only,
             font=FONT_SMALL, fg=COLOR_WHITE, bg=BG_PANEL, selectcolor=BG_MAIN,
             activebackground=BG_PANEL, activeforeground=COLOR_GOLD,
         ).pack(side="left", padx=4)
@@ -1031,8 +1038,11 @@ class PilotageReachyApp(tk.Tk):
             side="left", padx=4)
         tk.Button(manage, text="🗑 Désinstaller", command=self._uninstall_selected_app, **BTN_KW).pack(
             side="left", padx=4)
-        tk.Label(manage, text="Installer : décochez « Installées seulement », « Lister », choisissez une application grise.",
-                 font=FONT_SMALL, fg=COLOR_GRAY, bg=BG_PANEL).pack(side="left", padx=8)
+        wrap_to_width(tk.Label(
+            frame, text="Pour installer : décochez « Validées seulement », « Installées seulement », cliquez sur « Lister »,\n"
+                        "puis choisissez une application grisée.",
+            font=FONT_SMALL, fg=COLOR_GRAY, bg=BG_PANEL, justify="left", anchor="w",
+        )).pack(fill="x", padx=4, pady=(0, 6))
 
         self.apps_list = tk.Listbox(
             frame, height=8, bg=BG_MAIN, fg=COLOR_WHITE, font=FONT_SMALL,
@@ -1046,13 +1056,12 @@ class PilotageReachyApp(tk.Tk):
         self.apps_text = tk.Text(frame, height=6, wrap="word", state="disabled", bg=BG_MAIN, fg=COLOR_WHITE,
                                  font=FONT_SMALL, relief="flat", bd=0)
         self.apps_text.pack(fill="x")
-        tk.Label(
+        wrap_to_width(tk.Label(
             frame,
-            text=("Une application démarrée prend la main sur le robot : évitez les curseurs de la "
-                  "fenêtre pendant ce temps. L'app de conversation utilise très probablement un service "
-                  "en ligne, à configurer dans l'application elle-même."),
-            font=FONT_SMALL, fg=COLOR_GRAY, bg=BG_PANEL, justify="left", wraplength=640,
-        ).pack(anchor="w", pady=(8, 0))
+            text=("Une application démarrée prend la main sur le robot : évitez les curseurs de la fenêtre pendant ce temps. "
+                  "L'app de conversation utilise très probablement un service en ligne, à configurer dans l'application elle-même."),
+            font=FONT_SMALL, fg=COLOR_GRAY, bg=BG_PANEL, justify="left", anchor="w",
+        )).pack(fill="x", pady=(8, 0))
 
     @staticmethod
     def _app_items(result) -> list:
@@ -1231,25 +1240,35 @@ class PilotageReachyApp(tk.Tk):
         else:
             self._choose_entry(name, entries, lambda entry: self._confirm_install(name, entry))
 
-    def _entry_label(self, entry: dict) -> str:
-        url = entry.get("url") or ""
-        desc = str(entry.get("description") or "").strip().replace("\n", " ")
-        return (url + ("  —  " + desc[:70] if desc else "")).strip() or str(entry.get("name"))
+    @staticmethod
+    def _entry_label(entry: dict) -> str:
+        """Libellé court d'une publication : « auteur/application » et le début de sa description."""
+        url = str(entry.get("url") or "")
+        for prefix in ("https://huggingface.co/spaces/", "http://huggingface.co/spaces/", "https://hf.co/spaces/"):
+            if url.startswith(prefix):
+                url = url[len(prefix):]
+        desc = " ".join(str(entry.get("description") or "").split())
+        if len(desc) > 60:
+            desc = desc[:57] + "…"
+        return (url + ("   —   " + desc if desc else "")).strip() or str(entry.get("name"))
 
     def _choose_entry(self, name: str, entries: list, on_choice):
         """Plusieurs auteurs publient une application sous le même nom : on choisit laquelle installer."""
         win = tk.Toplevel(self)
-        win.title(f"Quelle version de « {name} » ?")
+        win.title(f"Installer « {name} »")
         win.configure(bg=BG_PANEL)
         win.transient(self)
-        tk.Label(win, text=f"{len(entries)} publications portent ce nom. Choisissez l'auteur (adresse) à installer :",
-                 font=FONT_SMALL, fg=COLOR_WHITE, bg=BG_PANEL).pack(anchor="w", padx=10, pady=(10, 4))
-        box = tk.Listbox(win, height=min(12, len(entries)), width=90, bg=BG_MAIN, fg=COLOR_WHITE, font=FONT_SMALL,
-                         relief="flat", exportselection=False)
+        rows = min(10, len(entries))
+        win.geometry(f"900x{150 + 20 * rows}+{self.winfo_rootx() + 60}+{self.winfo_rooty() + 80}")
+        win.minsize(700, 200)
+        tk.Label(win, text="Plusieurs auteurs publient sous ce nom. Choisissez la version à installer :",
+                 font=FONT_SMALL, fg=COLOR_WHITE, bg=BG_PANEL, anchor="w").pack(fill="x", padx=14, pady=(14, 6))
+        box = tk.Listbox(win, height=rows, bg=BG_MAIN, fg=COLOR_WHITE, font=FONT_SMALL, relief="flat",
+                         exportselection=False, selectbackground="#353a50")
         for entry in entries:
-            box.insert("end", self._entry_label(entry))
+            box.insert("end", "  " + self._entry_label(entry))
         box.selection_set(0)
-        box.pack(padx=10, pady=4, fill="both", expand=True)
+        box.pack(padx=14, pady=4, fill="both", expand=True)
 
         def ok():
             picked = box.curselection()
@@ -1258,17 +1277,13 @@ class PilotageReachyApp(tk.Tk):
                 on_choice(entries[picked[0]])
 
         row = tk.Frame(win, bg=BG_PANEL)
-        row.pack(pady=(4, 10))
-        tk.Button(row, text="Installer cette version", command=ok, **BTN_KW).pack(side="left", padx=6)
-        tk.Button(row, text="Annuler", command=win.destroy, **BTN_KW).pack(side="left", padx=6)
+        row.pack(pady=(8, 14))
+        tk.Button(row, text="Installer", command=ok, **BTN_KW).pack(side="left", padx=8)
+        tk.Button(row, text="Annuler", command=win.destroy, **BTN_KW).pack(side="left", padx=8)
 
     def _confirm_install(self, name: str, entry: dict):
         text = (f"Installer « {name} » sur le robot ?\n\n{self._entry_label(entry)}\n\n"
-                "L'installation télécharge l'application et ses paquets Python dans l'environnement des applications "
-                "du robot (apps_venv), partagé par toutes les applications. Elle peut durer plusieurs minutes et, si "
-                "elle impose des versions incompatibles, perturber des applications qui fonctionnent.\n\n"
-                "Conseil : sauvegardez d'abord cet environnement (voir « Maintenance du robot » du ReadMe).\n\n"
-                "Continuer ?")
+                "Cela modifie l'environnement partagé des applications et peut prendre quelques minutes.")
         if not self._confirm("Installer une application", text):
             self._apps_info("Installation annulée.", ok=True)
             return
@@ -1290,11 +1305,10 @@ class PilotageReachyApp(tk.Tk):
             self._apps_info("Cliquez d'abord sur « Lister » pour connaître les applications installées.")
             return
         if name not in self._apps_installed:
-            self._apps_info(f"« {name} » n'est pas installée sur le robot : rien à désinstaller.", ok=True)
+            self._apps_info(f"« {name} » n'est pas installée sur le robot.", ok=True)
             return
         if not self._confirm("Désinstaller une application",
-                             f"Désinstaller « {name} » du robot ?\n\nSi elle est en cours d'exécution, arrêtez-la "
-                             "d'abord. Vous pourrez la réinstaller plus tard depuis cet onglet."):
+                             f"Désinstaller « {name} » du robot ?\n\nArrêtez-la d'abord si elle tourne."):
             self._apps_info("Désinstallation annulée.", ok=True)
             return
         self._apps_job_active = True
@@ -1342,9 +1356,18 @@ class PilotageReachyApp(tk.Tk):
     def _stop_app(self):
         self._submit(
             rc.stop_current_app,
-            on_err=self._apps_error,
+            on_err=self._stop_app_error,
             on_ok=lambda _: (self._set_status("Application arrêtée.", ok=True), self.after(1000, self._app_status)),
         )
+
+    def _stop_app_error(self, e: Exception):
+        """Arrêter alors qu'aucune application ne tourne n'est pas une panne : simple information."""
+        if isinstance(e, rc.ReachyApiError) and e.status == 400 and "no app" in (e.detail or "").lower():
+            message = "Aucune application en cours."
+            self._set_status(message, ok=True)
+            self._show_app_text(message)
+            return
+        self._apps_error(e)
 
     def _app_status(self):
         self._submit(rc.current_app_status, on_ok=self._show_app_status, on_err=self._apps_error)
@@ -1457,12 +1480,12 @@ class PilotageReachyApp(tk.Tk):
         self.sounds_list.pack(fill="both", expand=True)
         self.sounds_list.bind("<Double-Button-1>", lambda _e: self._play_listed_sound())
 
-        tk.Label(
+        wrap_to_width(tk.Label(
             frame,
-            text=("Micro (écoute en direct) : pas encore disponible via l'API REST du daemon.\n"
+            text=("Micro (écoute en direct) : pas encore disponible via l'API REST du daemon. "
                   "Passera par le pipeline WebRTC (webrtcsink + alsasrc) déjà validé pour la caméra."),
-            font=FONT_SMALL, fg=COLOR_GRAY, bg=BG_PANEL, justify="left", wraplength=500,
-        ).pack(anchor="w", pady=(10, 0))
+            font=FONT_SMALL, fg=COLOR_GRAY, bg=BG_PANEL, justify="left", anchor="w",
+        )).pack(fill="x", pady=(10, 0))
 
     def _read_volumes(self):
         def applier(var):
