@@ -13,7 +13,7 @@ Le robot expose nativement une API REST + WebSocket via son daemon embarqué (`h
 
 ```
 ┌───────────────────────┐        /tool shell            ┌───────────────┐
-│   agent_groq_ng.py    │ ───────────────────────────▶  │ reachy_cmd.py │
+│   agent_groq_ng.py    │ ───────────────────────────▶ │ reachy_cmd.py │
 │  (Telegram / terminal)│                               └───────┬───────┘
 └───────────────────────┘                                       │ écrit (fcntl.flock)
                                                                 ▼
@@ -24,8 +24,8 @@ Le robot expose nativement une API REST + WebSocket via son daemon embarqué (`h
                                                    │ pilotage_reachy_Pi5.py │
                                                    │      (Tkinter)         │
                                                    └───────────┬────────────┘
-                                                                │ REST (reachy_client.py)
-                                                                ▼
+                                                               │ REST (reachy_client.py)
+                                                               ▼
                                                     daemon Reachy Mini (CM4)
                                                     http://reachy-mini.local:8000/api
 ```
