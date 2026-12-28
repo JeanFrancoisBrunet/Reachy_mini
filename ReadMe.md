@@ -181,7 +181,7 @@ Le SDK `reachy_mini` doit rester **à la même version dans les deux environneme
 4. **Sauvegarde avant toute modification** — `/venvs/apps_venv/bin/pip freeze > ~/apps_venv_freeze_AAAAMMJJ.txt`
 5. **Simulation** — `pip install --dry-run ...`. Attention : elle ne vérifie que les paquets à installer, pas les exigences de ceux déjà présents. Relancer `pip check` après l'installation réelle.
 6. **Retour arrière** — `/venvs/apps_venv/bin/pip install -r ~/apps_venv_freeze_AAAAMMJJ.txt`
-7. **Nettoyage** — supprimer la sauvegarde une fois le système stable.
+7. **Nettoyage** — supprimer les sauvegardes une fois le système stable.
 
 ### Règles
 - Priorité au SDK `reachy_mini` : toute borne de version qui le casserait est à écarter.
