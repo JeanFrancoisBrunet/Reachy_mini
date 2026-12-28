@@ -13,6 +13,7 @@ Réglages facultatifs, par variables d'environnement :
     REACHY_GST_PLUGIN_PATH  dossier des plugins GStreamer WebRTC si GST_PLUGIN_PATH n'est pas défini
     REACHY_CAMERA_FILE      fichier JPEG où reachy_camera.py écrit l'image courante
     REACHY_SDK_PYTHON       interpréteur Python du venv qui contient le SDK `reachy_mini`
+    REACHY_SSH_USER         utilisateur SSH du robot (lecture de son espace disque), `pollen` par défaut
 """
 
 import http.client
@@ -20,12 +21,14 @@ import json
 import math
 import mimetypes
 import os
+import socket
+import subprocess
 import sys
 import tempfile
 import uuid
 import urllib.error
 import urllib.request
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 REACHY_BASE_URL = os.environ.get("REACHY_BASE_URL", "http://reachy-mini.local:8000/api")
 REACHY_TIMEOUT = 3          # secondes — ne jamais bloquer l'appelant si le robot dort/hors ligne
@@ -332,6 +335,73 @@ def list_apps(source_kind: str | None = None):
     return _request("GET", path, timeout=REACHY_APPS_TIMEOUT)
 
 
+REACHY_SSH_USER = os.environ.get("REACHY_SSH_USER", "pollen")
+
+
+def robot_disk(timeout: float = 6.0) -> dict:
+    """Espace disque du robot en octets : {"size", "used", "avail"}.
+
+    L'API du daemon n'expose pas l'espace disque : on interroge le robot par SSH, sans mot de passe
+    (clé installée une fois avec `ssh-copy-id`). Lève ReachyError, avec la raison, si ce n'est pas possible."""
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", f"{REACHY_SSH_USER}@{robot_host()}",
+           "df -B1 --output=size,used,avail /"]
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        raise ReachyError("ssh n'est pas installé sur ce poste") from None
+    except subprocess.TimeoutExpired:
+        raise ReachyError("le robot n'a pas répondu en SSH") from None
+    if done.returncode != 0:
+        reason = (done.stderr.strip().splitlines() or ["échec de la connexion SSH"])[-1]
+        raise ReachyError(reason)
+    try:
+        size, used, avail = (int(x) for x in done.stdout.split("\n")[1].split())
+    except (IndexError, ValueError):
+        raise ReachyError(f"réponse inattendue de df : {done.stdout.strip()!r}") from None
+    if size <= 0:
+        raise ReachyError("taille du disque nulle")
+    return {"size": size, "used": used, "avail": avail}
+
+
+def robot_host() -> str:
+    """Nom ou adresse du robot, tiré de REACHY_BASE_URL (par défaut `reachy-mini.local`)."""
+    return urlparse(REACHY_BASE_URL).hostname or "reachy-mini.local"
+
+
+def app_web_url(raw_url) -> str | None:
+    """Adresse à ouvrir dans un navigateur pour l'interface web d'une application, ou None si elle n'en a pas.
+
+    Le daemon donne l'adresse sur laquelle l'application écoute (`custom_app_url`, souvent `http://0.0.0.0:7860`) :
+    un navigateur ne peut pas l'ouvrir telle quelle, on y met donc le nom du robot. Une adresse qui nomme déjà
+    un autre hôte est conservée."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return None
+    try:
+        parts = urlparse(raw_url.strip())
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    if parts.hostname in ("0.0.0.0", "::", "127.0.0.1", "localhost", "::1"):
+        host = robot_host()
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return parts._replace(netloc=host if port is None else f"{host}:{port}").geturl()
+    return raw_url.strip()
+
+
+def web_ui_ready(url: str, timeout: float = 1.0) -> bool:
+    """Vrai si le serveur de l'interface web accepte une connexion (l'application a fini de démarrer)."""
+    try:
+        parts = urlparse(url)
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        with socket.create_connection((parts.hostname, port), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
 def current_app_status():
     """État de l'application en cours d'exécution."""
     return _request("GET", "/apps/current-app-status")
@@ -345,6 +415,20 @@ def start_app(app_name: str) -> dict:
 def stop_current_app() -> dict:
     """Arrête l'application en cours."""
     return _request("POST", "/apps/stop-current-app", timeout=REACHY_APPS_TIMEOUT)
+
+
+def startup_app() -> str | None:
+    """Application lancée automatiquement au premier réveil du robot (None si aucune)."""
+    res = _request("GET", "/apps/startup-app")
+    name = res.get("startup_app") if isinstance(res, dict) else None
+    return str(name) if name else None
+
+
+def set_startup_app(app_name: str | None) -> str | None:
+    """Choisit l'application lancée au réveil (None : aucune). Elle doit être installée sur le robot."""
+    res = _request("PUT", "/apps/startup-app", {"startup_app": app_name}, timeout=REACHY_APPS_TIMEOUT)
+    name = res.get("startup_app") if isinstance(res, dict) else None
+    return str(name) if name else None
 
 
 def _job_id(res, action: str) -> str:

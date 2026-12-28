@@ -44,6 +44,7 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from tkinter import ttk
 
 import reachy_client as rc
@@ -1000,25 +1001,33 @@ class PilotageReachyApp(tk.Tk):
         tk.Button(btn_row, text="💬 Conversation", command=self._start_conversation, **BTN_KW).pack(
             side="left", padx=4
         )
+        tk.Button(btn_row, text="🌐 Interface web", command=self._open_web_ui, **BTN_KW).pack(
+            side="left", padx=4
+        )
 
         # Liste courte : seules les applications validées par l'utilisateur sont proposées par défaut
         self._apps_all = []
-        self._apps_view = []
-        self._apps_installed = None  # noms installés sur le robot (None tant que la liste n'a pas été lue)
-        self._apps_entries = {}      # nom -> entrées complètes de la liste en ligne (nécessaires pour installer)
+        self._apps_view = [] 
+        self._apps_installed = None    # noms installés sur le robot (None tant que la liste n'a pas été lue)
+        self._apps_entries = {}        # nom -> entrées complètes de la liste en ligne (nécessaires pour installer)
         self._apps_job_active = False  # une installation / désinstallation est en cours
+        self._apps_web = {}            # nom -> adresse de l'interface web (applications qui en proposent une)
+        self._apps_startup = None      # application lancée au réveil du robot (None : aucune)
+        self._apps_space = {}          # nom -> page Hugging Face de l'application (interface hébergée ou description)
+        self._web_wait_id = 0          # numéro de l'attente en cours de l'interface web (annule la précédente)
         self._apps_valid = self._load_valid_apps()
+        self._apps_websites = self._load_websites()  # applications qui sont des sites web : « 🌐 Interface web » seulement
         filt = tk.Frame(frame, bg=BG_PANEL)
         filt.pack(fill="x", pady=(0, 6))
         self.apps_only_valid = tk.BooleanVar(value=bool(self._apps_valid))
         tk.Checkbutton(
-            filt, text="Validées seulement", variable=self.apps_only_valid, command=self._refresh_apps_view,
+            filt, text="Validées seulement", variable=self.apps_only_valid, command=self._on_apps_filter_toggle,
             font=FONT_SMALL, fg=COLOR_WHITE, bg=BG_PANEL, selectcolor=BG_MAIN,
             activebackground=BG_PANEL, activeforeground=COLOR_GOLD,
         ).pack(side="left", padx=4)
         self.apps_installed_only = tk.BooleanVar(value=True)
         tk.Checkbutton(
-            filt, text="Installées seulement", variable=self.apps_installed_only,
+            filt, text="Installées seulement", variable=self.apps_installed_only, command=self._on_apps_filter_toggle,
             font=FONT_SMALL, fg=COLOR_WHITE, bg=BG_PANEL, selectcolor=BG_MAIN,
             activebackground=BG_PANEL, activeforeground=COLOR_GOLD,
         ).pack(side="left", padx=4)
@@ -1038,11 +1047,18 @@ class PilotageReachyApp(tk.Tk):
             side="left", padx=4)
         tk.Button(manage, text="🗑 Désinstaller", command=self._uninstall_selected_app, **BTN_KW).pack(
             side="left", padx=4)
+        tk.Button(manage, text="⏰ Au réveil", command=self._toggle_startup_app, **BTN_KW).pack(
+            side="left", padx=(12, 4))
         wrap_to_width(tk.Label(
-            frame, text="Pour installer : décochez « Validées seulement », « Installées seulement », cliquez sur « Lister »,\n"
-                        "puis choisissez une application grisée.",
+            frame, text="Installer : décochez « Validées seulement » et « Installées seulement », puis choisissez une "
+                        "application grisée.\n"
+                        "🌐 Interface web : ouvre la page de n'importe quelle application, pour s'informer sur elle.\n"
+                        "Une application grisée marquée 🌐 n'est qu'un site web : elle ne s'installe pas sur le robot.",
             font=FONT_SMALL, fg=COLOR_GRAY, bg=BG_PANEL, justify="left", anchor="w",
-        )).pack(fill="x", padx=4, pady=(0, 6))
+        )).pack(fill="x", padx=4, pady=(0, 4))
+        self.apps_disk = tk.Label(frame, text="Espace du robot : lecture…", font=FONT_SMALL, fg=COLOR_GRAY,
+                                  bg=BG_PANEL, anchor="w")
+        self.apps_disk.pack(fill="x", padx=4, pady=(0, 6))
 
         self.apps_list = tk.Listbox(
             frame, height=8, bg=BG_MAIN, fg=COLOR_WHITE, font=FONT_SMALL,
@@ -1051,17 +1067,12 @@ class PilotageReachyApp(tk.Tk):
         self.apps_list.pack(fill="both", expand=True)
         self.apps_list.bind("<Double-Button-1>", lambda _e: self._start_selected_app())
         self._refresh_apps_view()
-        tk.Label(frame, text="État de l'application en cours :", font=FONT_SMALL,
+        tk.Label(frame, text="Messages et état de l'application :", font=FONT_SMALL,
                  fg=COLOR_GRAY, bg=BG_PANEL).pack(anchor="w", pady=(8, 2))
-        self.apps_text = tk.Text(frame, height=6, wrap="word", state="disabled", bg=BG_MAIN, fg=COLOR_WHITE,
+        self.apps_text = tk.Text(frame, height=7, wrap="word", state="disabled", bg=BG_MAIN, fg=COLOR_WHITE,
                                  font=FONT_SMALL, relief="flat", bd=0)
         self.apps_text.pack(fill="x")
-        wrap_to_width(tk.Label(
-            frame,
-            text=("Une application démarrée prend la main sur le robot : évitez les curseurs de la fenêtre pendant ce temps. "
-                  "L'app de conversation utilise très probablement un service en ligne, à configurer dans l'application elle-même."),
-            font=FONT_SMALL, fg=COLOR_GRAY, bg=BG_PANEL, justify="left", anchor="w",
-        )).pack(fill="x", pady=(8, 0))
+        self.after(1500, self._list_apps)  # liste lue dès l'ouverture : installer, désinstaller et démarrer en ont besoin
 
     @staticmethod
     def _app_items(result) -> list:
@@ -1096,26 +1107,63 @@ class PilotageReachyApp(tk.Tk):
         return names
 
     def _list_apps(self):
-        self._set_status("Lecture de la liste des applications…", ok=True)
+        self._apps_info("Lecture de la liste des applications…", ok=True)
         installed_only = self.apps_installed_only.get()
         self._submit(lambda: self._read_apps(installed_only), on_ok=self._fill_apps, on_err=self._apps_error)
+        self._submit(rc.startup_app, on_ok=self._set_startup_view, on_err=lambda e: None)
+        self._submit(rc.robot_disk, on_ok=self._show_disk, on_err=self._disk_unavailable)
 
     def _read_apps(self, installed_only: bool):
         """Thread de travail : (applications à afficher, noms des applications installées, entrées complètes)."""
-        installed = self._app_names(rc.list_apps("installed"))
+        installed_list = rc.list_apps("installed")
+        installed = self._app_names(installed_list)
+        web = self._web_addresses(installed_list)
+        space = self._space_pages(installed_list)
         if installed_only:
-            return installed, installed, {}
+            return installed, installed, {}, web, space
         everything = rc.list_apps()
-        return self._app_names(everything), installed, self._app_entries(everything)
+        space = {**self._space_pages(everything), **space}
+        return self._app_names(everything), installed, self._app_entries(everything), web, space
+
+    @classmethod
+    def _web_addresses(cls, installed_list) -> dict:
+        """Nom -> adresse web, pour les applications installées qui annoncent une interface web."""
+        found = {}
+        for name, items in cls._app_entries(installed_list).items():
+            for item in items:
+                extra = item.get("extra")
+                url = rc.app_web_url(extra.get("custom_app_url") if isinstance(extra, dict) else None)
+                if url:
+                    found[name] = url
+                    break
+        return found
+
+    @classmethod
+    def _space_pages(cls, apps_list) -> dict:
+        """Nom -> page Hugging Face de l'application (Space), quand la liste la donne."""
+        found = {}
+        for name, items in cls._app_entries(apps_list).items():
+            for item in items:
+                url = str(item.get("url") or "")
+                extra = item.get("extra")
+                space_id = extra.get("id") if isinstance(extra, dict) else None
+                if not url.startswith("https://huggingface.co/spaces/") and isinstance(space_id, str) and "/" in space_id:
+                    url = "https://huggingface.co/spaces/" + space_id
+                if url.startswith("https://huggingface.co/spaces/"):
+                    found[name] = url
+                    break
+        return found
 
     def _fill_apps(self, result):
-        names, installed, entries = result
+        names, installed, entries, web, space = result
+        self._apps_web = web
+        self._apps_space = space
         self._apps_installed = set(installed)
         self._apps_entries = entries
         self._apps_all = sorted(set(names), key=str.lower)  # plusieurs auteurs publient sous le même nom
         self._refresh_apps_view()
         not_installed = sum(1 for n in self._apps_all if n not in self._apps_installed)
-        self._set_status(
+        self._apps_info(
             f"{len(self._apps_all)} application(s) distincte(s) ({len(names)} entrées), "
             f"{len(self._apps_installed)} installée(s), {len(self._apps_valid)} validée(s)"
             + (f" ; {not_installed} non installée(s), en gris." if not_installed else "."), ok=True)
@@ -1131,14 +1179,70 @@ class PilotageReachyApp(tk.Tk):
         except (OSError, ValueError):
             return []
 
+    @staticmethod
+    def _load_websites() -> list:
+        """Applications à ouvrir par leur page web (clé « web » du fichier ; télé-présence par défaut)."""
+        try:
+            with open(APPS_VALID_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and "web" in data:
+                return [str(n) for n in data["web"] if n]
+        except (OSError, ValueError):
+            pass
+        return ["telepresence"]
+
     def _save_valid_apps(self):
         tmp = APPS_VALID_FILE + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"validees": self._apps_valid}, f, ensure_ascii=False, indent=2)
+                json.dump({"validees": self._apps_valid, "web": self._apps_websites}, f, ensure_ascii=False, indent=2)
             os.replace(tmp, APPS_VALID_FILE)
         except OSError as e:
-            self._set_status(f"Liste validée non enregistrée : {e}", ok=False)
+            self._apps_info(f"Liste validée non enregistrée : {e}", ok=False)
+
+    def _on_apps_filter_toggle(self):
+        """Cocher ou décocher une case relit tout de suite la liste, sans clic sur « Lister »."""
+        self._refresh_apps_view()
+        self._list_apps()
+
+    @staticmethod
+    def _go(octets: int) -> str:
+        """Octets -> « 4,4 Go » (comme `df -h`, base 1024), sans décimale à partir de 10 Go."""
+        value = octets / 2 ** 30
+        return (f"{value:.0f}" if value >= 10 else f"{value:.1f}").replace(".", ",") + " Go"
+
+    def _show_disk(self, disk: dict):
+        free = disk["avail"] / disk["size"] * 100
+        text = (f"Espace du robot pour les applications : {self._go(disk['avail'])} libres sur "
+                f"{self._go(disk['size'])} ({free:.0f} % libre)")
+        self.apps_disk.configure(text=text, fg=COLOR_RED if free < 10 else COLOR_ORANGE if free < 25 else COLOR_GREEN)
+
+    def _disk_unavailable(self, e: Exception):
+        self.apps_disk.configure(
+            text=f"Espace du robot : non lu ({describe_error(e)}). SSH sans mot de passe requis, voir le ReadMe.",
+            fg=COLOR_GRAY)
+
+    def _set_startup_view(self, name):
+        self._apps_startup = name
+        self._refresh_apps_view()
+
+    def _toggle_startup_app(self):
+        """Choisit l'application lancée au réveil du robot ; un second clic sur la même l'enlève."""
+        name = self._selected_app_name()
+        if not name:
+            self._apps_info("Sélectionnez d'abord l'application à lancer au réveil du robot.")
+            return
+        if self._apps_installed is not None and name not in self._apps_installed:
+            self._apps_info(f"« {name} » n'est pas installée sur le robot : elle ne peut pas se lancer au réveil.")
+            return
+        target = None if name == self._apps_startup else name
+
+        def done(result):
+            self._set_startup_view(result)
+            self._apps_info(f"« {result} » se lancera au réveil du robot." if result
+                            else "Plus aucune application ne se lance au réveil du robot.", ok=True)
+
+        self._submit(lambda: rc.set_startup_app(target), on_ok=done, on_err=self._apps_error)
 
     def _refresh_apps_view(self):
         """Affiche les applications validées (ou toutes), filtrées par le texte saisi."""
@@ -1149,7 +1253,8 @@ class PilotageReachyApp(tk.Tk):
         self.apps_list.delete(0, "end")
         for i, name in enumerate(self._apps_view):
             mark = "★ " if name in self._apps_valid else "  "
-            self.apps_list.insert("end", mark + name)
+            self.apps_list.insert("end", mark + name + ("   🌐" if name in self._apps_websites else "")
+                                 + ("   ⏰ au réveil" if name == self._apps_startup else ""))
             if self._apps_installed is not None and name not in self._apps_installed:
                 self.apps_list.itemconfig(i, fg=COLOR_GRAY)  # publiée en ligne, pas installée : ne démarrera pas
 
@@ -1162,7 +1267,7 @@ class PilotageReachyApp(tk.Tk):
     def _validate_selected_app(self):
         name = self._selected_app_name()
         if not name:
-            self._set_status("Sélectionnez d'abord une application (décochez « Validées seulement » pour voir toutes).",
+            self._apps_info("Sélectionnez d'abord une application (décochez « Validées seulement » pour voir toutes).",
                              ok=False)
             return
         if name not in self._apps_valid:
@@ -1170,38 +1275,149 @@ class PilotageReachyApp(tk.Tk):
             self._apps_valid.sort(key=str.lower)
             self._save_valid_apps()
         self._refresh_apps_view()
-        self._set_status(f"« {name} » ajoutée à la liste validée.", ok=True)
+        self._apps_info(f"« {name} » ajoutée à la liste validée.", ok=True)
 
     def _unvalidate_selected_app(self):
         name = self._selected_app_name()
         if not name or name not in self._apps_valid:
-            self._set_status("Sélectionnez une application validée (★) à retirer.", ok=False)
+            self._apps_info("Sélectionnez une application validée (★) à retirer.", ok=False)
             return
         self._apps_valid.remove(name)
         self._save_valid_apps()
         self._refresh_apps_view()
-        self._set_status(f"« {name} » retirée de la liste validée.", ok=True)
+        self._apps_info(f"« {name} » retirée de la liste validée.", ok=True)
 
-    def _start_app(self, name: str):
+    def _start_app(self, name: str, tries: int = 0):
         if self._apps_installed is not None and name not in self._apps_installed:
             message = (f"« {name} » n'est pas installée sur le robot : démarrage non envoyé (le daemon répondrait "
                        "par une erreur 500). Les applications grisées sont seulement publiées en ligne ; "
                        "l'installation se fait depuis le tableau de bord du robot, puis « Lister ».")
-            self._set_status(message, ok=False)
-            self._show_app_text(message)
+            self._apps_info(message, ok=False)
             return
-        self._set_status(f"Démarrage de {name}…", ok=True)
+        self._apps_info(f"Démarrage de {name}…", ok=True)
+        self._web_wait_id += 1  # annule l'attente d'une interface web demandée pour une autre application
         self._submit(
             lambda: rc.start_app(name),
-            on_err=lambda e: self._apps_error(e, hint_not_installed=True),
-            on_ok=lambda _: (self._set_status(f"Application démarrée : {name}", ok=True),
-                             self.after(1500, self._app_status)),
+            on_err=lambda e: self._start_app_error(name, e, tries),
+            on_ok=lambda _: (self._apps_info(f"Application démarrée : {name}", ok=True),
+                             self.after(1500, self._app_status),
+                             self._after_start(name)),
         )
+
+    def _start_app_error(self, name: str, e: Exception, tries: int):
+        """Le daemon n'accepte qu'une application à la fois : on dit laquelle tourne et on bascule si besoin."""
+        if not (isinstance(e, rc.ReachyApiError) and e.status == 400 and "already running" in (e.detail or "").lower()):
+            self._apps_error(e, hint_not_installed=True)
+            return
+        self._submit(rc.current_app_status, on_err=self._apps_error,
+                     on_ok=lambda st: self._switch_app(name, self._running_app_name(st), e, tries))
+
+    def _switch_app(self, name: str, running, error: Exception, tries: int):
+        if running == name:
+            self._apps_info(f"« {name} » tourne déjà.", ok=True)
+            self.after(500, lambda: self._after_start(name))
+        elif running and tries < 3:
+            self._apps_info(f"« {running} » est en cours : arrêt, puis démarrage de « {name} »…", ok=True)
+            self._submit(rc.stop_current_app, on_err=self._apps_error,
+                         on_ok=lambda _: self.after(2000, lambda: self._start_app(name, tries + 1)))
+        else:
+            self._apps_error(error)
+
+    # ---------- Interface web des applications ----------
+    def _after_start(self, name: str):
+        """Une application qui a une interface web la sert sur un port du robot : on l'ouvre quand elle répond."""
+        url = self._apps_web.get(name)
+        if not url:
+            if self._apps_installed is None:  # liste jamais lue : on ne sait pas encore si l'appli a une interface web
+                self._submit(lambda: self._web_addresses(rc.list_apps("installed")),
+                             on_ok=lambda web: (self._apps_web.update(web), self._after_start(name))
+                             if web.get(name) else None)
+            return
+        self._web_wait_id += 1
+        self._wait_web_ui(name, url, self._web_wait_id, 0)
+
+    def _wait_web_ui(self, name: str, url: str, wait_id: int, tries: int):
+        """Interroge le port toutes les 1,5 s (30 s au plus) sans bloquer : ouvre le navigateur dès qu'il répond."""
+        if wait_id != self._web_wait_id:
+            return
+        if tries == 0:
+            self._apps_info(f"« {name} » démarre : ouverture de son interface web dès qu'elle répond…", ok=True)
+
+        def on_ready(ready):
+            if wait_id != self._web_wait_id:
+                return
+            if ready:
+                self._browse(name, url)
+            elif tries >= 20:
+                self._apps_info(f"« {name} » ne répond pas encore sur {url}. Réessayez avec « 🌐 Interface web » "
+                                "dans quelques secondes, ou ouvrez cette adresse dans un navigateur.")
+            else:
+                self.after(1500, lambda: self._wait_web_ui(name, url, wait_id, tries + 1))
+
+        self._submit(lambda: rc.web_ui_ready(url), on_ok=on_ready, on_err=lambda e: on_ready(False))
+
+    def _browse(self, name: str, url: str, hosted: bool = False):
+        try:
+            opened = webbrowser.open(url)
+        except Exception:  # navigateur introuvable : l'adresse reste affichée
+            opened = False
+        if opened and hosted:
+            self._apps_info(
+                f"Page Hugging Face de « {name} » demandée au navigateur : {url}\n"
+                "Si elle propose une interface, connectez-vous avec votre compte Hugging Face.", ok=True)
+        elif opened:
+            self._apps_info(f"Interface web de « {name} » demandée au navigateur : {url}", ok=True)
+        else:
+            self._apps_info(f"Impossible d'ouvrir le navigateur. Interface web de « {name} » : {url}")
+
+    def _open_web_ui(self):
+        """Ouvre l'interface web de l'application sélectionnée, sinon de celle qui tourne."""
+        name = self._selected_app_name()
+        if name:
+            self._open_web_ui_of(name)
+            return
+        self._submit(rc.current_app_status, on_ok=self._open_running_web_ui, on_err=self._apps_error)
+
+    def _open_running_web_ui(self, status):
+        name = self._running_app_name(status)
+        if not name:
+            self._apps_info("Aucune application en cours, et aucune sélectionnée dans la liste.")
+            return
+        self._open_web_ui_of(name)
+
+    def _open_web_ui_of(self, name: str):
+        """Page du robot si l'application tourne (et en a une), sinon sa page Hugging Face."""
+        local = self._apps_web.get(name)
+        if self._apps_installed is None:
+            self._apps_info("Cliquez d'abord sur « Lister ».")
+        elif local:
+            # La page du robot n'existe que pendant que l'application tourne : on vérifie laquelle est en cours.
+            self._submit(rc.current_app_status, on_ok=lambda st: self._open_local_if_running(name, local, st),
+                         on_err=self._apps_error)
+        elif name in self._apps_space:
+            self._browse(name, self._apps_space[name], hosted=True)
+        else:
+            self._apps_info(f"« {name} » : aucune page web connue pour cette application.")
+
+    @staticmethod
+    def _running_app_name(status):
+        info = status.get("info") if isinstance(status, dict) else None
+        name = info.get("name") if isinstance(info, dict) else None
+        return str(name) if name else None
+
+    def _open_local_if_running(self, name: str, url: str, status):
+        if self._running_app_name(status) == name:
+            self._web_wait_id += 1
+            self._wait_web_ui(name, url, self._web_wait_id, 0)
+        elif name in self._apps_space:  # pas démarrée : sa page du robot n'existe pas encore
+            self._browse(name, self._apps_space[name], hosted=True)
+        else:
+            self._apps_info(f"« {name} » n'est pas démarrée : sa page web s'ouvre toute seule au démarrage.")
 
     def _start_selected_app(self):
         name = self._selected_app_name()
         if not name:
-            self._set_status("Sélectionnez une application dans la liste.", ok=False)
+            self._apps_info("Sélectionnez une application dans la liste.", ok=False)
             return
         self._start_app(name)
 
@@ -1215,8 +1431,8 @@ class PilotageReachyApp(tk.Tk):
         return bool(messagebox.askyesno(title, text))
 
     def _apps_info(self, message: str, ok: bool = False):
-        self._set_status(message, ok=ok)
-        self._show_app_text(message)
+        """Message de l'onglet Apps : affiché une seule fois, dans la zone de l'onglet (vert si tout va bien)."""
+        self._show_app_text(message, ok)
 
     def _install_selected_app(self):
         name = self._selected_app_name()
@@ -1228,6 +1444,9 @@ class PilotageReachyApp(tk.Tk):
             return
         if self._apps_installed is not None and name in self._apps_installed:
             self._apps_info(f"« {name} » est déjà installée sur le robot.", ok=True)
+            return
+        if name in self._apps_websites:
+            self._apps_info(f"« {name} » est un site web (🌐) : rien à installer, utilisez « 🌐 Interface web ».", ok=True)
             return
         entries = [e for e in self._apps_entries.get(name, []) if str(e.get("source_kind", "")) == "hf_space"]
         if not entries:
@@ -1341,31 +1560,35 @@ class PilotageReachyApp(tk.Tk):
         tail = "\n".join(logs[-15:])
         if status == "done":
             self._apps_job_active = False
-            self._set_status(f"{what.capitalize()} de « {name} » terminée.", ok=True)
-            self._show_app_text(f"{what.capitalize()} de « {name} » terminée.\n\n{tail}")
+            self._show_app_text(f"{what.capitalize()} de « {name} » terminée.\n\n{tail}", True)
             self._list_apps()  # met à jour la liste des applications installées
         elif status == "failed":
             self._apps_job_active = False
-            self._set_status(f"{what.capitalize()} de « {name} » échouée (détail dans l'onglet).", ok=False)
-            self._show_app_text(f"{what.capitalize()} de « {name} » échouée.\n\n{tail}")
+            if what == "installation" and "does not appear to be a python project" in tail.lower():
+                if name not in self._apps_websites:  # pas un paquet Python : c'est un site web, on s'en souvient
+                    self._apps_websites.append(name)
+                    self._save_valid_apps()
+                    self._refresh_apps_view()
+                self._show_app_text(f"« {name} » est un site web, pas une application à installer (🌐). Utilisez "
+                                    "« 🌐 Interface web » pour l'ouvrir.\n\n" + tail, False)
+                return
+            self._show_app_text(f"{what.capitalize()} de « {name} » échouée.\n\n{tail}", False)
         else:
-            self._set_status(f"{what.capitalize()} de « {name} » en cours…", ok=True)
-            self._show_app_text(f"{what.capitalize()} de « {name} » en cours…\n\n{tail}")
+            self._show_app_text(f"{what.capitalize()} de « {name} » en cours…\n\n{tail}", True)
             self.after(2000, lambda: self._poll_job(job_id, what, name, tries + 1))
 
     def _stop_app(self):
         self._submit(
             rc.stop_current_app,
             on_err=self._stop_app_error,
-            on_ok=lambda _: (self._set_status("Application arrêtée.", ok=True), self.after(1000, self._app_status)),
+            on_ok=lambda _: (self._apps_info("Application arrêtée.", ok=True), self.after(1000, self._app_status)),
         )
 
     def _stop_app_error(self, e: Exception):
         """Arrêter alors qu'aucune application ne tourne n'est pas une panne : simple information."""
         if isinstance(e, rc.ReachyApiError) and e.status == 400 and "no app" in (e.detail or "").lower():
             message = "Aucune application en cours."
-            self._set_status(message, ok=True)
-            self._show_app_text(message)
+            self._apps_info(message, ok=True)
             return
         self._apps_error(e)
 
@@ -1373,10 +1596,18 @@ class PilotageReachyApp(tk.Tk):
         self._submit(rc.current_app_status, on_ok=self._show_app_status, on_err=self._apps_error)
 
     def _show_app_status(self, status):
-        self._show_app_text(json.dumps(status, indent=2, ensure_ascii=False))
+        name = self._running_app_name(status)
+        state = str(status.get("state", "")) if isinstance(status, dict) else ""
+        error = status.get("error") if isinstance(status, dict) else None
+        if not name:
+            self._apps_info("Aucune application en cours.", ok=True)
+        elif error:
+            self._apps_info(f"« {name} » : {state or 'erreur'}\n{error}", ok=False)
+        else:
+            self._apps_info(f"« {name} » : {state or 'en cours'}", ok=True)
 
-    def _show_app_text(self, text: str):
-        self.apps_text.configure(state="normal")
+    def _show_app_text(self, text: str, ok=None):
+        self.apps_text.configure(state="normal", fg=COLOR_WHITE if ok is None else COLOR_GREEN if ok else COLOR_RED)
         self.apps_text.delete("1.0", "end")
         self.apps_text.insert("1.0", text)
         self.apps_text.configure(state="disabled")
@@ -1388,8 +1619,7 @@ class PilotageReachyApp(tk.Tk):
             message += ("\n\nCause fréquente : l'application figure dans la liste en ligne mais n'est pas installée "
                         "sur le robot. Cochez « Installées seulement » puis « Lister » pour ne voir que celles "
                         "qui peuvent démarrer ; l'installation se fait depuis le tableau de bord du robot.")
-        self._set_status(message, ok=False)
-        self._show_app_text(message)
+        self._apps_info(message, ok=False)
 
     # ---------- Onglet Voix ----------
     def _build_tab_voix(self):

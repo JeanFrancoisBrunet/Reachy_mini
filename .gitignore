@@ -30,3 +30,7 @@ reachy_camera_frame.jpg.log
 venv/
 images/
 voices/
+id_*
+*.pem
+*.pub
+reachy_ssh*
