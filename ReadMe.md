@@ -13,7 +13,7 @@ Le robot expose nativement une API REST + WebSocket via son daemon embarqué (`h
 
 ```
 ┌───────────────────────┐        /tool shell            ┌───────────────┐
-│   agent_groq_ng.py    │ ───────────────────────────▶ │ reachy_cmd.py │
+│   agent_groq_ng.py    │ ───────────────────────────▶  │ reachy_cmd.py │
 │  (Telegram / terminal)│                               └───────┬───────┘
 └───────────────────────┘                                       │ écrit (fcntl.flock)
                                                                 ▼
