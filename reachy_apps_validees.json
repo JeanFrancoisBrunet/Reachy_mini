@@ -1,10 +1,14 @@
 {
   "validees": [
     "reachy_alive",
+    "reachy_mini_3d_web_viz",
     "reachy_mini_conversation_app",
     "reachy_mini_radio",
     "reachy_mini_testbench",
     "reachy_radio_dancer",
     "reachy_web"
+  ],
+  "web": [
+    "telepresence"
   ]
 }

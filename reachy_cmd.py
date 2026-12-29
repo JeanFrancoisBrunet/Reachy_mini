@@ -2,7 +2,7 @@
 """
 reachy_cmd.py — dépose une commande dans la file JSON lue par pilotage_reachy_Pi5.py.
 
-Appelé par agent_groq_ng.py via le tool `shell` existant (whitelist étendue à `python3`) :
+Appelé par agent_groq_ng.py via le script autorisé « reachy » (commande /reachy, liste blanche LAUNCHABLE_SCRIPTS) :
     python3 reachy_cmd.py look <left|right|up|down|center>
     python3 reachy_cmd.py gesture <mouvement> [jeu_de_mouvements]
     python3 reachy_cmd.py antennas <gauche_deg> [droite_deg]
@@ -91,6 +91,18 @@ def append_command(action: str, args: str) -> None:
             fcntl.flock(f, fcntl.LOCK_UN)
 
     print(f"🤖 Commande '{action}' ({args or '—'}) mise en file.")
+    # L'interface vide la file toutes les 250 ms : si l'ordre y est encore après 2 s, elle n'est pas lancée.
+    for _ in range(8):
+        time.sleep(0.25)
+        try:
+            with open(QUEUE_FILE) as f:
+                pending = json.loads(f.read() or "[]")
+        except (OSError, json.JSONDecodeError):
+            return
+        if not any(isinstance(c, dict) and c.get("ts") == entry["ts"] for c in pending):
+            print("✅ Prise en charge par l'interface de pilotage.")
+            return
+    print("⚠️ Ordre en attente : l'interface pilotage_reachy_Pi5.py ne semble pas lancée.")
 
 
 if __name__ == "__main__":
