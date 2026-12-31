@@ -10,6 +10,8 @@ Appelé par agent_groq_ng.py via le script autorisé « reachy » (commande /rea
     python3 reachy_cmd.py volume <0-100>
     python3 reachy_cmd.py speak <texte>
     python3 reachy_cmd.py stop
+    python3 reachy_cmd.py wake     (réveille le robot et active les moteurs)
+    python3 reachy_cmd.py sleep    (position de repli, puis moteurs désactivés)
     python3 reachy_cmd.py state
 
 agent_groq_ng.py ne connaît jamais le format JSON interne : cet unique script fait le pont,
@@ -26,7 +28,7 @@ import os
 
 from reachy_client import QUEUE_FILE  # chemin partagé avec pilotage_reachy_Pi5.py
 
-ALLOWED_ACTIONS = {"look", "gesture", "state", "antennas", "speak", "body", "volume", "stop"}
+ALLOWED_ACTIONS = {"look", "gesture", "state", "antennas", "speak", "body", "volume", "stop", "wake", "sleep"}
 DIRECTIONS = {"left", "right", "up", "down", "center"}
 
 
@@ -56,7 +58,7 @@ def validate(action: str, args: str) -> str | None:
             return "volume attendu entre 0 et 100"
     if action == "speak" and not args.strip():
         return "texte attendu"
-    if action in {"stop", "state"} and args.strip():
+    if action in {"stop", "state", "wake", "sleep"} and args.strip():
         return "aucun argument attendu"
     return None
 

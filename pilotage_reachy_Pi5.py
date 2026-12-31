@@ -54,6 +54,7 @@ POLL_INTERVAL_MS = 250      # lecture de la file de commandes
 PUMP_INTERVAL_MS = 40       # récupération des résultats du thread de travail
 TARGET_INTERVAL_MS = 50     # cadence maximale d'envoi du pilotage continu
 AUTO_STATE_MS = 2000        # actualisation automatique de l'onglet État
+APPS_RUNNING_MS = 3000      # relecture de l'application en cours (onglet Apps affiché)
 REPEAT_POLL_MS = 400        # cadence de surveillance d'un mouvement répété
 REPEAT_MIN_GAP_S = 1.0      # délai minimal après un lancement avant de revérifier (le mouvement doit apparaître comme « en cours »)
 CAMERA_POLL_MS = 120        # relecture de l'image écrite par reachy_camera.py
@@ -224,25 +225,25 @@ class PilotageReachyApp(tk.Tk):
         self._worker = BackendWorker()
         self._worker.start()
 
-        self._head_buttons = []        # remplis dans _build_tab_tete, pour le cooldown
-        self._spoken = []              # [(nom de fichier sur le robot, texte)] ; modifié seulement par le thread de travail
-        self._target_dirty = False     # un curseur a bougé : une cible est à envoyer
-        self._target_inflight = False  # une cible est en cours d'envoi
-        self._state_inflight = False   # une lecture d'état est en cours
-        self._status_ok = True         # dernier statut affiché : succès ou erreur
-        self._repeat_active = False    # répétition de mouvement en cours
-        self._repeat_busy = False      # une vérification / un lancement est en cours
+        self._head_buttons = []          # remplis dans _build_tab_tete, pour le cooldown
+        self._spoken = []                # [(nom de fichier sur le robot, texte)] ; modifié seulement par le thread de travail
+        self._target_dirty = False       # un curseur a bougé : une cible est à envoyer
+        self._target_inflight = False    # une cible est en cours d'envoi
+        self._state_inflight = False     # une lecture d'état est en cours
+        self._status_ok = True           # dernier statut affiché : succès ou erreur
+        self._repeat_active = False      # répétition de mouvement en cours
+        self._repeat_busy = False        # une vérification / un lancement est en cours
         self._repeat_pause_until = None  # fin de la pause entre deux répétitions
-        self._repeat_next_at = 0.0     # horodatage (monotonic) de la prochaine vérification
-        self._repeat_last = None       # dernier mouvement lancé
-        self._cam_proc = None          # processus reachy_camera.py
-        self._film_active = False      # enregistrement d'un film en cours
+        self._repeat_next_at = 0.0       # horodatage (monotonic) de la prochaine vérification
+        self._repeat_last = None         # dernier mouvement lancé
+        self._cam_proc = None            # processus reachy_camera.py
+        self._film_active = False        # enregistrement d'un film en cours
         self._film_path = ""
         self._cam_log = None
         self._cam_mtime = 0.0
-        self._cam_last_update = 0.0    # dernière image nouvelle reçue (monotonic)
+        self._cam_last_update = 0.0      # dernière image nouvelle reçue (monotonic)
         self._cam_ticks = 0
-        self._cam_photo = None         # référence à l'image affichée (sinon Tk la perd)
+        self._cam_photo = None           # référence à l'image affichée (sinon Tk la perd)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         splash = SplashScreen(self)
@@ -328,8 +329,7 @@ class PilotageReachyApp(tk.Tk):
 
     def _do_sleep(self):
         # Important : on rejoue d'abord le mouvement de repli (goto_sleep),
-        # qui a besoin des moteurs actifs pour bouger — puis on coupe seulement après,
-        # une fois le mouvement terminé.
+        # qui a besoin des moteurs actifs pour bouger — puis on coupe seulement après, une fois le mouvement terminé.
         self._set_status("Mise en position de repli…", ok=True)
         self._submit(rc.goto_sleep, on_ok=lambda _: self.after(2000, self._finish_sleep))
 
@@ -364,6 +364,7 @@ class PilotageReachyApp(tk.Tk):
         style.configure("Reachy.Horizontal.TScale", background=BG_PANEL)
 
         notebook = ttk.Notebook(self)
+        self._notebook = notebook
         notebook.pack(fill="both", expand=True)
 
         self.tab_etat = tk.Frame(notebook, bg=BG_PANEL)
@@ -391,6 +392,7 @@ class PilotageReachyApp(tk.Tk):
         self._build_tab_camera()
         self._build_tab_apps()
         self._build_tab_voix()
+        notebook.select(self.tab_apps)  # l'onglet Apps s'ouvre en premier
 
         self.status_var = tk.StringVar(value="Prêt.")
         self._status_label = tk.Label(
@@ -1041,6 +1043,11 @@ class PilotageReachyApp(tk.Tk):
         tk.Entry(filt, textvariable=self.apps_filter, width=18, font=FONT_SMALL, bg=BG_MAIN, fg=COLOR_WHITE,
                  insertbackground=COLOR_WHITE, relief="flat").pack(side="left")
 
+        self._running_inflight = False  # une lecture de l'application en cours est en cours
+        self.apps_running = tk.Label(frame, text="Application en cours : lecture…", font=FONT_SMALL, fg=COLOR_GRAY,
+                                     bg=BG_PANEL, anchor="w")
+        self.apps_running.pack(fill="x", padx=4, pady=(0, 6))
+
         manage = tk.Frame(frame, bg=BG_PANEL)
         manage.pack(fill="x", pady=(0, 6))
         tk.Button(manage, text="⬇ Installer sur le robot", command=self._install_selected_app, **BTN_KW).pack(
@@ -1072,6 +1079,7 @@ class PilotageReachyApp(tk.Tk):
         self.apps_text = tk.Text(frame, height=7, wrap="word", state="disabled", bg=BG_MAIN, fg=COLOR_WHITE,
                                  font=FONT_SMALL, relief="flat", bd=0)
         self.apps_text.pack(fill="x")
+        self.after(1000, self._running_tick)
         self.after(1500, self._list_apps)  # liste lue dès l'ouverture : installer, désinstaller et démarrer en ont besoin
 
     @staticmethod
@@ -1593,7 +1601,43 @@ class PilotageReachyApp(tk.Tk):
         self._apps_error(e)
 
     def _app_status(self):
+        self._refresh_running()
         self._submit(rc.current_app_status, on_ok=self._show_app_status, on_err=self._apps_error)
+
+    def _running_tick(self):
+        """Tant que l'onglet Apps est affiché, relit toutes les 3 s quelle application tourne."""
+        try:
+            if str(self._notebook.select()) == str(self.tab_apps):
+                self._refresh_running()
+        finally:
+            self.after(APPS_RUNNING_MS, self._running_tick)
+
+    def _refresh_running(self):
+        if self._running_inflight:
+            return
+        self._running_inflight = True
+
+        def done(status):
+            self._running_inflight = False
+            self._show_running(status)
+
+        def fail(_e):
+            self._running_inflight = False
+            self.apps_running.configure(text="Application en cours : inconnue (robot injoignable)", fg=COLOR_GRAY)
+
+        self._submit(rc.current_app_status, done, fail)
+
+    def _show_running(self, status):
+        name = self._running_app_name(status)
+        state = str(status.get("state", "")) if isinstance(status, dict) else ""
+        if not name:
+            self.apps_running.configure(text="Application en cours : aucune", fg=COLOR_GRAY)
+        elif status.get("error"):
+            self.apps_running.configure(text=f"Application en cours : {name} (erreur)", fg=COLOR_RED)
+        elif state and state.lower() != "running":
+            self.apps_running.configure(text=f"Application en cours : {name} ({state})", fg=COLOR_ORANGE)
+        else:
+            self.apps_running.configure(text=f"Application en cours : ● {name}", fg=COLOR_GREEN)
 
     def _show_app_status(self, status):
         name = self._running_app_name(status)
@@ -1953,6 +1997,12 @@ class PilotageReachyApp(tk.Tk):
             job = lambda: rc.look(args or "center", duration=LOOK_DURATION)
         elif action == "state":
             self._refresh_state()
+            return
+        elif action == "wake":          # mêmes séquences que le réveil au lancement et le bouton « Off »
+            self._wake_and_enable()
+            return
+        elif action == "sleep":
+            self._do_sleep()
             return
         elif action == "gesture":
             name, _, dataset = args.partition(" ")
