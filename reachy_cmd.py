@@ -14,6 +14,9 @@ Appelé par agent_groq_ng.py via le script autorisé « reachy » (commande /rea
     python3 reachy_cmd.py sleep    (position de repli, puis moteurs désactivés)
     python3 reachy_cmd.py state
 
+Si l'interface de pilotage n'est pas lancée, elle est démarrée automatiquement (voir ensure_gui) :
+désactivable avec la variable d'environnement REACHY_AUTOSTART=0.
+
 agent_groq_ng.py ne connaît jamais le format JSON interne : cet unique script fait le pont,
 avec un verrou fcntl (même pattern que append_exchange_to_history() dans agent_groq_ng.py)
 pour éviter toute écriture concurrente corrompue si plusieurs commandes arrivent vite.
@@ -25,8 +28,15 @@ import json
 import fcntl
 import time
 import os
+import subprocess
 
 from reachy_client import QUEUE_FILE  # chemin partagé avec pilotage_reachy_Pi5.py
+
+GUI_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pilotage_reachy_Pi5.py")
+GUI_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pilotage_reachy_auto.log")
+AUTOSTART = os.environ.get("REACHY_AUTOSTART", "1").strip().lower() not in ("0", "non", "no", "false", "off")
+GUI_START_GRACE_S = 14      # après le lancement : l'interface réveille le robot (jusqu'à plusieurs secondes) avant d'écouter la file
+GUI_CRASH_CHECK_S = 4       # si le processus s'arrête dans ce délai : le lancement a échoué (pas d'écran, erreur…)
 
 ALLOWED_ACTIONS = {"look", "gesture", "state", "antennas", "speak", "body", "volume", "stop", "wake", "sleep"}
 DIRECTIONS = {"left", "right", "up", "down", "center"}
@@ -63,6 +73,104 @@ def validate(action: str, args: str) -> str | None:
     return None
 
 
+def _gui_running() -> bool:
+    """Vrai si un processus Python exécute pilotage_reachy_Pi5.py (lecture de /proc, aucune commande lancée)."""
+    me = os.getpid()
+    name = os.path.basename(GUI_SCRIPT)
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit() and int(p) != me]
+    except OSError:
+        return False
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")
+        except OSError:
+            continue
+        if any(a.decode("utf-8", "replace").endswith(name) for a in argv[1:3] if a):
+            return True
+    return False
+
+
+def _gui_env() -> dict:
+    """Environnement graphique : celui de l'appelant si présent, sinon la session du bureau (DISPLAY :0)."""
+    env = dict(os.environ)
+    uid = os.getuid()
+    env.setdefault("DISPLAY", ":0")
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+    xauth = os.path.expanduser("~/.Xauthority")
+    if "XAUTHORITY" not in env and os.path.exists(xauth):
+        env["XAUTHORITY"] = xauth
+    if "WAYLAND_DISPLAY" not in env and os.path.exists(f"/run/user/{uid}/wayland-0"):
+        env["WAYLAND_DISPLAY"] = "wayland-0"
+    return env
+
+
+def ensure_gui() -> bool:
+    """Lance l'interface de pilotage si elle ne tourne pas. Renvoie False si elle est absente ET n'a pas pu démarrer.
+    Un verrou évite deux lancements simultanés quand plusieurs ordres arrivent d'affilée."""
+    if _gui_running():
+        return True
+    if not AUTOSTART:
+        return False
+    if not os.path.isfile(GUI_SCRIPT):
+        print(f"⚠️ Interface introuvable : {GUI_SCRIPT}")
+        return False
+    lock = open(QUEUE_FILE + ".launch", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if _gui_running():                      # lancée entre-temps par un autre ordre
+            return True
+        print("🚀 Interface de pilotage non lancée : démarrage automatique…")
+        try:
+            log_start = os.path.getsize(GUI_LOG) if os.path.exists(GUI_LOG) else 0
+            log = open(GUI_LOG, "a")
+            proc = subprocess.Popen([sys.executable, GUI_SCRIPT], cwd=os.path.dirname(GUI_SCRIPT),
+                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                    start_new_session=True, env=_gui_env())
+        except OSError as e:
+            print(f"❌ Lancement impossible : {e}")
+            return False
+        for _ in range(GUI_CRASH_CHECK_S * 4):
+            time.sleep(0.25)
+            if proc.poll() is not None:
+                tail = ""
+                try:
+                    with open(GUI_LOG, "rb") as f:               # seulement ce que CE lancement a écrit
+                        f.seek(log_start)
+                        tail = " ".join(f.read().decode("utf-8", "replace").strip().splitlines()[-2:])[-200:]
+                except OSError:
+                    pass
+                print(f"❌ L'interface s'est arrêtée au démarrage (code {proc.returncode}) : {tail or 'voir ' + GUI_LOG}")
+                print("   Elle a besoin du bureau graphique du Pi (session ouverte).")
+                return False
+        print(f"⏳ Interface démarrée : attente du réveil du robot ({GUI_START_GRACE_S} s)…")
+        time.sleep(GUI_START_GRACE_S)
+        return True
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+
+
+def _withdraw(ts: float) -> None:
+    """Retire de la file un ordre que personne n'a pris en charge : il ne doit pas s'exécuter plus tard, sans prévenir."""
+    try:
+        with open(QUEUE_FILE, "r+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                f.seek(0)
+                raw = f.read()
+                cmds = json.loads(raw) if raw.strip() else []
+                keep = [c for c in cmds if not (isinstance(c, dict) and c.get("ts") == ts)]
+                f.seek(0)
+                f.truncate()
+                json.dump(keep, f)
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+    except (OSError, json.JSONDecodeError):
+        pass
+
+
 def append_command(action: str, args: str) -> None:
     if action not in ALLOWED_ACTIONS:
         print(f"❌ Action non autorisée : {action} (autorisées : {', '.join(sorted(ALLOWED_ACTIONS))})")
@@ -73,6 +181,7 @@ def append_command(action: str, args: str) -> None:
         print(f"❌ Arguments invalides pour '{action}' : {error}")
         sys.exit(1)
 
+    gui_ok = ensure_gui()
     entry = {"action": action, "args": args, "ts": time.time()}
 
     if not os.path.exists(QUEUE_FILE):
@@ -94,7 +203,7 @@ def append_command(action: str, args: str) -> None:
 
     print(f"🤖 Commande '{action}' ({args or '—'}) mise en file.")
     # L'interface vide la file toutes les 250 ms : si l'ordre y est encore après 2 s, elle n'est pas lancée.
-    for _ in range(8):
+    for _ in range(8 if not gui_ok else 16):
         time.sleep(0.25)
         try:
             with open(QUEUE_FILE) as f:
@@ -104,7 +213,9 @@ def append_command(action: str, args: str) -> None:
         if not any(isinstance(c, dict) and c.get("ts") == entry["ts"] for c in pending):
             print("✅ Prise en charge par l'interface de pilotage.")
             return
-    print("⚠️ Ordre en attente : l'interface pilotage_reachy_Pi5.py ne semble pas lancée.")
+    _withdraw(entry["ts"])
+    print("⚠️ Ordre annulé : l'interface pilotage_reachy_Pi5.py n'est pas lancée." if not gui_ok else
+          "⚠️ Ordre annulé : l'interface tourne mais n'a pas répondu à temps (démarrage lent ?) — réessayez dans un instant.")
 
 
 if __name__ == "__main__":
