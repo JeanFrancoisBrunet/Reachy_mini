@@ -12,6 +12,7 @@ Appelé par agent_groq_ng.py via le script autorisé « reachy » (commande /rea
     python3 reachy_cmd.py stop
     python3 reachy_cmd.py wake     (réveille le robot et active les moteurs)
     python3 reachy_cmd.py sleep    (position de repli, puis moteurs désactivés)
+    python3 reachy_cmd.py camera <on|off>   (démarre / arrête la caméra ; le robot doit être réveillé)
     python3 reachy_cmd.py state
 
 Si l'interface de pilotage n'est pas lancée, elle est démarrée automatiquement (voir ensure_gui) :
@@ -38,7 +39,7 @@ AUTOSTART = os.environ.get("REACHY_AUTOSTART", "1").strip().lower() not in ("0",
 GUI_START_GRACE_S = 14      # après le lancement : l'interface réveille le robot (jusqu'à plusieurs secondes) avant d'écouter la file
 GUI_CRASH_CHECK_S = 4       # si le processus s'arrête dans ce délai : le lancement a échoué (pas d'écran, erreur…)
 
-ALLOWED_ACTIONS = {"look", "gesture", "state", "antennas", "speak", "body", "volume", "stop", "wake", "sleep"}
+ALLOWED_ACTIONS = {"look", "gesture", "state", "antennas", "speak", "body", "volume", "stop", "wake", "sleep", "camera"}
 DIRECTIONS = {"left", "right", "up", "down", "center"}
 
 
@@ -68,6 +69,8 @@ def validate(action: str, args: str) -> str | None:
             return "volume attendu entre 0 et 100"
     if action == "speak" and not args.strip():
         return "texte attendu"
+    if action == "camera" and args.strip() not in {"on", "off"}:
+        return "on ou off attendu"
     if action in {"stop", "state", "wake", "sleep"} and args.strip():
         return "aucun argument attendu"
     return None

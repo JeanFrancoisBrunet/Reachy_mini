@@ -63,6 +63,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 APPS_VALID_FILE = os.environ.get("REACHY_APPS_FILE", os.path.join(HERE, "reachy_apps_validees.json"))
 WAKE_ATTEMPTS = 6           # tentatives de réveil (le daemon peut ne pas être prêt au lancement)
 WAKE_RETRY_DELAY_S = 3      # secondes entre deux tentatives
+STARTUP_APP_DELAY_MS = 6000  # après un réveil : délai avant de relancer l'application du réveil si le daemon ne l'a pas fait
+CAMERA_AWAKE_WAIT_S = 8     # commande « camera on » : attente maximale que les moteurs soient actifs (réveil en cours)
 LOOK_DURATION = 0.3         # secondes — mouvement de tête plus réactif qu'avant (était 0.8)
 LOOK_COOLDOWN_MS = int(LOOK_DURATION * 1000) + 50  # désactive les boutons le temps du mouvement
 
@@ -323,15 +325,49 @@ class PilotageReachyApp(tk.Tk):
         self._set_status("Réveil du robot…", ok=True)
         self._submit(
             job,
-            on_ok=lambda _: self._set_status("Robot réveillé, moteurs activés.", ok=True),
+            on_ok=lambda _: (self._set_status("Robot réveillé, moteurs activés.", ok=True),
+                             self.after(STARTUP_APP_DELAY_MS, self._launch_startup_app)),
             on_err=lambda e: self._set_status(f"Réveil impossible : {describe_error(e)}", ok=False),
+        )
+
+    def _launch_startup_app(self):
+        """Après un réveil, relance l'application choisie « au réveil » (onglet Apps) si aucune ne tourne.
+        Le daemon la lance lui-même au premier réveil ; ce passage couvre les réveils suivants (après une veille)."""
+        def job():
+            name = rc.startup_app()
+            if not name or self._running_app_name(rc.current_app_status()):
+                return None
+            try:
+                rc.start_app(name)
+            except rc.ReachyApiError as e:
+                if e.status == 400 and "already running" in (e.detail or "").lower():
+                    return None     # le daemon venait de la lancer
+                raise
+            return name
+
+        self._submit(
+            job,
+            on_ok=lambda name: self._set_status(f"Application du réveil lancée : {name}.", ok=True) if name else None,
+            on_err=lambda e: self._set_status(f"Application du réveil non lancée : {describe_error(e)}", ok=False),
         )
 
     def _do_sleep(self):
         # Important : on rejoue d'abord le mouvement de repli (goto_sleep),
         # qui a besoin des moteurs actifs pour bouger — puis on coupe seulement après, une fois le mouvement terminé.
-        self._set_status("Mise en position de repli…", ok=True)
-        self._submit(rc.goto_sleep, on_ok=lambda _: self.after(2000, self._finish_sleep))
+        # L'application en cours (conversation, radio…) est arrêtée avant le repli, sinon elle garde la main
+        # sur le robot et continue de tourner pendant la veille.
+        self._set_status("Arrêt de l'application en cours, puis position de repli…", ok=True)
+        self._submit(self._stop_app_then_sleep, on_ok=lambda _: self.after(2000, self._finish_sleep))
+
+    @staticmethod
+    def _stop_app_then_sleep():
+        try:
+            rc.stop_current_app()
+            time.sleep(1.5)     # laisse l'application rendre la main
+        except rc.ReachyApiError as e:
+            if not (e.status == 400 and "no app" in (e.detail or "").lower()):
+                raise
+        return rc.goto_sleep()
 
     def _finish_sleep(self):
         self._submit(
@@ -850,6 +886,43 @@ class PilotageReachyApp(tk.Tk):
         self.camera_label.configure(image="", text="Connexion à la caméra… (quelques secondes)", fg=COLOR_GRAY)
         self._set_status("Caméra : démarrage du flux…", ok=True)
         self.after(CAMERA_POLL_MS, self._camera_tick)
+
+    def _camera_command(self, mode: str):
+        """Commande « camera on|off » venue de l'agent : mêmes actions que le bouton de l'onglet Caméra."""
+        if mode == "off":
+            if self._cam_proc is None:
+                self._set_status("Caméra déjà arrêtée.", ok=True)
+            else:
+                self._stop_camera()
+                self._set_status("Caméra arrêtée (commande agent_groq_ng).", ok=True)
+            return
+        if self._cam_proc is not None:
+            self._set_status("Caméra déjà en marche.", ok=True)
+            return
+
+        def check_awake():
+            deadline = time.monotonic() + CAMERA_AWAKE_WAIT_S
+            while True:
+                state = rc.get_state()
+                mode_now = str(state.get("control_mode", "")) if isinstance(state, dict) else ""
+                if mode_now.lower() == "enabled":
+                    return True
+                if time.monotonic() >= deadline:
+                    raise rc.ReachyError(f"caméra non démarrée : le robot n'est pas réveillé "
+                                         f"(control_mode : {mode_now or 'inconnu'}) — faites d'abord « wake »")
+                time.sleep(1.0)
+
+        def start(_):
+            if self._cam_proc is None:
+                try:
+                    self._notebook.select(self.tab_camera)
+                except tk.TclError:
+                    pass
+                self._toggle_camera()
+
+        self._set_status("Caméra : vérification du réveil du robot…", ok=True)
+        self._submit(check_awake, on_ok=start,
+                     on_err=lambda e: self._set_status(describe_error(e), ok=False))
 
     def _camera_tick(self):
         if self._cam_proc is None:
@@ -2003,6 +2076,9 @@ class PilotageReachyApp(tk.Tk):
             return
         elif action == "sleep":
             self._do_sleep()
+            return
+        elif action == "camera":
+            self._camera_command(args)
             return
         elif action == "gesture":
             name, _, dataset = args.partition(" ")
